@@ -54,7 +54,8 @@ export function encode(svgString, opts = {}) {
   // ---- v0.3-proto: CSS resolution, use/symbol index, structures pre-pass ----
   const cssRules = collectCssRules(svg, warnings);
   const idIndex = new Map();
-  collectIdIndex(svg, idIndex, 0);
+  const idAncestors = new Map();
+  collectIdIndex(svg, idIndex, idAncestors, [], 0);
   const structs = collectStructures(svg, warnings);
   const usedStructs = new Set();
   const structRef = (a, attrName, kind, what) => {
@@ -71,13 +72,40 @@ export function encode(svgString, opts = {}) {
     return i;
   };
 
-  // SVG precedence: presentation attributes < stylesheet < style="" attribute
-  const resolveAttrs = (node) => {
-    if (!cssRules.length && !node.attrs.style) return node.attrs;
-    const merged = { ...node.attrs };
-    for (const r of cssRules) if (r.matches(node)) Object.assign(merged, r.decls);
-    if (node.attrs.style) Object.assign(merged, parseInlineStyle(node.attrs.style, warnings));
-    return merged;
+  // SVG cascade: presentation attributes < stylesheet (specificity, source order)
+  // < inline style < stylesheet !important. Custom properties inherit; var()
+  // resolves at apply time. ancestors = path of nodes from the root (nearest last).
+  const cascade = (node, ancestors, inheritedVars) => {
+    const isRoot = ancestors.length === 0;
+    if (!cssRules.length && !node.attrs.style) return { attrs: node.attrs, vars: inheritedVars };
+    const vars = { ...inheritedVars };
+    const matched = [];
+    let order = 0;
+    for (const rule of cssRules) {
+      order++;
+      if (matchChain(rule.chain, node, ancestors, isRoot)) matched.push({ rule, order });
+    }
+    matched.sort((a, b) => (a.rule.spec - b.rule.spec) || (a.order - b.order));
+    const attrs = { ...node.attrs };
+    const important = {};
+    for (const { rule } of matched) {
+      for (const [prop, value] of Object.entries(rule.decls)) {
+        if (rule.important) important[prop] = value; else attrs[prop] = value;
+      }
+      Object.assign(vars, rule.custom);
+    }
+    if (node.attrs.style) {
+      const inl = parseInlineStyle(node.attrs.style, warnings, vars);
+      Object.assign(attrs, inl.decls);
+      Object.assign(vars, inl.custom);
+    }
+    Object.assign(attrs, important);
+    const out = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      const rv = resolveVars(v, vars, warnings);
+      if (rv !== null) out[k] = rv;
+    }
+    return { attrs: out, vars };
   };
 
   // ---- walk the tree ----
@@ -89,7 +117,8 @@ export function encode(svgString, opts = {}) {
   const inheritableKeys = ['fill', 'fillOpacity', 'stroke', 'strokeOpacity', 'strokeWidth', 'lineCap', 'lineJoin', 'dash', 'evenodd'];
 
   const rootStyle = { fill: '#000000', fillOpacity: 1, stroke: null, strokeOpacity: 1, strokeWidth: 1, lineCap: 'butt', lineJoin: 'miter', dash: null, evenodd: false };
-  for (const [k, v] of Object.entries(readPresentationAttrs(resolveAttrs(svg), warnings, gradIndex))) {
+  const rootCascade = cascade(svg, [], {});
+  for (const [k, v] of Object.entries(readPresentationAttrs(rootCascade.attrs, warnings, gradIndex))) {
     if (v !== undefined) rootStyle[k] = v;
   }
 
@@ -103,7 +132,7 @@ export function encode(svgString, opts = {}) {
   }
   const restChildren = svg.children.filter((n) => !(typeof n === 'object' && (n.tag === 'animate' || n.tag === 'animateTransform')));
 
-  walk(restChildren, rootMatrix, rootStyle, 0, { clip: null, mask: null }, new Set());
+  walk(restChildren, rootMatrix, rootStyle, 0, { clip: null, mask: null }, new Set(), [svg], rootCascade.vars);
 
   for (const s of collectStopAnims(gradients)) {
     const e = parseAnimEntry(s.node, warnings, scale);
@@ -169,7 +198,8 @@ export function encode(svgString, opts = {}) {
     for (const k of ['fill', 'stroke', 'stroke-width', 'opacity', 'fill-opacity', 'stroke-opacity']) {
       if (node.attrs[k] !== undefined) usePaint[k] = node.attrs[k];
     }
-    const a = { ...resolveAttrs(target), ...usePaint };
+    const { attrs: targetAttrs } = cascade(target, idAncestors.get(target) ?? [svg], {});
+    const a = { ...targetAttrs, ...usePaint };
     if (target.tag === 'symbol' && target.attrs.viewBox) {
       warnings.push(`symbol ${href}: viewBox scaling approximated (translate only)`);
     }
@@ -177,7 +207,7 @@ export function encode(svgString, opts = {}) {
       const own = readPresentationAttrs(a, warnings, gradIndex);
       const st = { ...inheritedStyle };
       for (const k of inheritableKeys) if (own[k] !== undefined) st[k] = own[k];
-      walk(target.children, m, st, depth + 1, refs, nextVisiting);
+      walk(target.children, m, st, depth + 1, refs, nextVisiting, [...(idAncestors.get(target) ?? [svg]), target], {});
     } else if (SUPPORTED_SHAPES.has(target.tag)) {
       const shape = buildShape(target.tag, a, warnings);
       if (shape) encodeElement(shape, a, m, inheritedStyle, refs, []);
@@ -188,7 +218,7 @@ export function encode(svgString, opts = {}) {
     }
   }
 
-  function walk(nodes, matrix, inheritedStyle, depth, refs, visiting) {
+  function walk(nodes, matrix, inheritedStyle, depth, refs, visiting, chain, cssVars) {
     if (depth > MAX_DEPTH) { warnings.push(`nesting deeper than ${MAX_DEPTH} skipped`); return; }
     for (const node of nodes) {
       const tag = node.tag;
@@ -196,7 +226,7 @@ export function encode(svgString, opts = {}) {
       if (tag === 'animate' || tag === 'animateTransform') continue; // consumed by parent (element/group/root)
       if (tag === 'animateMotion' || tag === 'set') { warnings.push(`<${tag}> not carried (v1)`); continue; }
       if (tag === 'g' || tag === 'a' || tag === 'switch') {
-        const a = resolveAttrs(node);
+        const { attrs: a, vars: myVars } = cascade(node, chain, cssVars);
         const ownRefs = {
           clip: structRef(a, 'clip-path', 'clipPath', 'clip-path') ?? refs.clip,
           mask: structRef(a, 'mask', 'mask', 'mask') ?? refs.mask,
@@ -209,7 +239,7 @@ export function encode(svgString, opts = {}) {
         let m = matrix;
         if (node.attrs.transform) m = mul(matrix, parseTransform(node.attrs.transform));
         const start = elements.length;
-        walk(node.children, m, style, depth + 1, ownRefs, visiting);
+        walk(node.children, m, style, depth + 1, ownRefs, visiting, [...chain, node], myVars);
         const end = elements.length;
         // transform animations on a group distribute exactly to every descendant
         for (const c of node.children) {
@@ -236,7 +266,7 @@ export function encode(svgString, opts = {}) {
         continue;
       }
       if (tag === 'text') {
-        const a = resolveAttrs(node);
+        const { attrs: a } = cascade(node, chain, cssVars);
         const shape = buildTextShape(a, node, warnings);
         if (shape) encodeElement(shape, a, matrix, inheritedStyle, refs, node.children.filter((c) => typeof c === 'object' && (c.tag === 'title' || c.tag === 'desc')));
         continue;
@@ -246,7 +276,7 @@ export function encode(svgString, opts = {}) {
         continue;
       }
 
-      const a = resolveAttrs(node);
+      const { attrs: a } = cascade(node, chain, cssVars);
       const shape = buildShape(tag, a, warnings);
       if (!shape) continue;
       let m = matrix;
@@ -606,10 +636,87 @@ function collectText(node) {
   return out;
 }
 
+// ---- v0.3 CSS static evaluator v2 ----
+// CSS never enters the format; this resolves it to concrete presentation
+// attributes at encode time. Supported: selector chains with descendant/child
+// combinators, :root, specificity, source order, !important tiers, and
+// var() with :root-style custom-property inheritance.
+
+const CSS_KNOWN = new Set(['fill', 'stroke', 'stroke-width', 'fill-opacity', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'fill-rule', 'font-family', 'font-size', 'font-weight', 'text-anchor', 'opacity']);
+
+
+function parseSimpleSelector(s) {
+  const simple = { tag: null, id: null, classes: [], root: false };
+  if (s.startsWith(':root')) { simple.root = true; s = s.slice(5); }
+  const tm = /^([a-zA-Z][\w-]*)/.exec(s);
+  if (tm) { simple.tag = tm[1]; s = s.slice(tm[1].length); }
+  const im = /^#([\w-]+)/.exec(s);
+  if (im) { simple.id = im[1]; s = s.slice(im[0].length); }
+  for (const cm of s.matchAll(/\.([\w-]+)/g)) simple.classes.push(cm[1]);
+  const residue = s.replace(/\.([\w-]+)/g, '');
+  if (residue) return null; // pseudo-elements/classes/attribute leftovers
+  return simple;
+}
+
+function parseSelectorChain(sel) {
+  const chain = [];
+  let pending = null;
+  const tokens = sel.split(/\s*([>+~])\s*|\s+/).filter((x) => x !== undefined && x !== '');
+  for (const t of tokens) {
+    if (t === '>' || t === '+' || t === '~') { pending = t; continue; }
+    const simple = parseSimpleSelector(t);
+    if (!simple) return null;
+    chain.push({ comb: chain.length ? (pending || ' ') : null, simple });
+    pending = null;
+  }
+  return chain.length ? chain : null;
+}
+
+function chainSpecificity(chain) {
+  let b = 0, c = 0;
+  for (const { simple } of chain) {
+    if (simple.id) b += 10; // id column, scaled — beats any class count
+    b += simple.classes.length + (simple.root ? 1 : 0);
+    if (simple.tag && simple.tag !== '*') c += 1;
+  }
+  return b * 100 + c;
+}
+
+function matchSimpleSelector(simple, node, isRoot) {
+  if (simple.root) return isRoot;
+  if (simple.tag && simple.tag !== '*' && simple.tag !== node.tag) return false;
+  if (simple.id && node.attrs.id !== simple.id) return false;
+  if (simple.classes.length) {
+    const have = new Set(String(node.attrs.class ?? '').split(/\s+/));
+    if (!simple.classes.every((cl) => have.has(cl))) return false;
+  }
+  return true;
+}
+
+function matchChain(chain, node, ancestors, isRoot) {
+  if (!matchSimpleSelector(chain[chain.length - 1].simple, node, isRoot)) return false;
+  let ai = ancestors.length - 1;
+  for (let i = chain.length - 2; i >= 0; i--) {
+    const { comb, simple } = chain[i];
+    if (comb === '>') {
+      if (ai < 0) return false;
+      if (!matchSimpleSelector(simple, ancestors[ai], ai === 0)) return false;
+      ai--;
+    } else {
+      let found = false;
+      while (ai >= 0) {
+        if (matchSimpleSelector(simple, ancestors[ai], ai === 0)) { found = true; ai--; break; }
+        ai--;
+      }
+      if (!found) return false;
+    }
+  }
+  return true;
+}
+
 function collectCssRules(svg, warnings) {
   const rules = [];
   let droppedRules = 0, droppedDecls = 0, stylesSeen = 0;
-  const KNOWN = new Set(['fill', 'stroke', 'stroke-width', 'fill-opacity', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'fill-rule', 'font-family', 'font-size', 'font-weight', 'text-anchor', 'opacity']);
   const stack = [svg];
   while (stack.length) {
     const node = stack.pop();
@@ -618,39 +725,29 @@ function collectCssRules(svg, warnings) {
       if (ch.tag === 'style') {
         stylesSeen++;
         const cssText = collectText(ch).replace(/\/\*[\s\S]*?\*\//g, '');
-        if (/@[a-zA-Z-]+/.test(cssText)) droppedRules++; // at-rules (media/keyframes/font-face…)
+        if (/@[a-zA-Z-]+/.test(cssText)) droppedRules++;
         for (const m of cssText.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-          const selectorText = m[1].trim();
-          for (const sel of selectorText.split(',')) {
-            const s = sel.trim();
-            if (!s) continue;
-            if (/[\s>+~:[@]/.test(s)) { droppedRules++; continue; } // combinators, pseudo, attribute, at-
-            const tag = /^([a-zA-Z][\w-]*)/.exec(s)?.[1] ?? null;
-            if (tag && !(tag in { svg: 1 }) && !SUPPORTED_SHAPES.has(tag) && !['g', 'text'].includes(tag) && tag !== '*') {
-              // selector for an element class we cannot emit — still resolvable for matching shapes
-            }
-            const classes = [...s.matchAll(/\.([\w-]+)/g)].map((x) => x[1]);
-            const id = /#([\w-]+)/.exec(s)?.[1] ?? null;
-            const decls = {};
+          for (const sel of m[1].split(',')) {
+            const chain = parseSelectorChain(sel.trim());
+            if (!chain) { droppedRules++; continue; }
+            const decls = {}, custom = {};
+            let important = false;
             for (const d of m[2].split(';')) {
               const i = d.indexOf(':');
               if (i < 0) continue;
               const prop = d.slice(0, i).trim().toLowerCase();
-              let value = d.slice(i + 1).split('!')[0].trim();
-              if (!prop || !value) continue;
-              if (value.includes('var(') || value.includes('calc(') || !KNOWN.has(prop)) { droppedDecls++; continue; }
+              const raw = d.slice(i + 1).trim();
+              if (!prop || !raw) continue;
+              const imp = /!\s*important\s*$/.test(raw);
+              const value = raw.replace(/!\s*important\s*$/, '').trim();
+              if (!value) continue;
+              if (prop.startsWith('--')) { custom[prop] = value; continue; }
+              if (!CSS_KNOWN.has(prop) || value.includes('calc(')) { droppedDecls++; continue; }
+              if (imp) important = true;
               decls[prop] = value;
             }
-            if (Object.keys(decls).length) {
-              rules.push({ tag: tag === '*' ? null : tag, classes, id, decls, matches(node) {
-                if (this.tag && this.tag !== node.tag) return false;
-                if (this.id && node.attrs.id !== this.id) return false;
-                if (this.classes.length) {
-                  const have = new Set(String(node.attrs.class ?? '').split(/\s+/));
-                  if (!this.classes.every((c) => have.has(c))) return false;
-                }
-                return true;
-              } });
+            if (Object.keys(decls).length || Object.keys(custom).length) {
+              rules.push({ chain, spec: chainSpecificity(chain), decls, custom, important });
             }
           }
         }
@@ -659,34 +756,52 @@ function collectCssRules(svg, warnings) {
       }
     }
   }
-  if (stylesSeen && droppedRules) warnings.push(`CSS: ${droppedRules} rule group(s) unsupported (pseudo/media/combinators) — dropped`);
+  if (stylesSeen && droppedRules) warnings.push(`CSS: ${droppedRules} rule group(s) unsupported (pseudo/media/at-rules/sibling-combinators) — dropped`);
   if (droppedDecls) warnings.push(`CSS: ${droppedDecls} declaration(s) unsupported — dropped`);
   return rules;
 }
 
-function parseInlineStyle(s, warnings) {
-  const out = {};
-  const KNOWN = new Set(['fill', 'stroke', 'stroke-width', 'fill-opacity', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'fill-rule', 'font-family', 'font-size', 'font-weight', 'text-anchor', 'opacity']);
+function resolveVars(value, vars, warnings) {
+  if (!value.includes('var(')) return value;
+  const out = value.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^()]*))?\)/g, (m, name, fallback) => {
+    if (vars[name] != null) return vars[name];
+    if (fallback != null && fallback.trim() !== '') return fallback.trim();
+    return '\u0000';
+  });
+  if (out.includes('\u0000')) { warnings.push('CSS var() unresolved — declaration dropped'); return null; }
+  if (out.includes('var(')) { warnings.push('CSS var() nested too deep — declaration dropped'); return null; }
+  return out;
+}
+
+function parseInlineStyle(s, warnings, vars) {
+  const decls = {}, custom = {};
   let dropped = 0;
   for (const d of String(s).split(';')) {
     const i = d.indexOf(':');
     if (i < 0) continue;
     const prop = d.slice(0, i).trim().toLowerCase();
-    const value = d.slice(i + 1).split('!')[0].trim();
-    if (!prop || !value) continue;
-    if (!KNOWN.has(prop) || value.includes('var(') || value.includes('calc(')) { dropped++; continue; }
-    out[prop] = value;
+    const raw = d.slice(i + 1).trim();
+    if (!prop || !raw) continue;
+    const value = raw.replace(/!\s*important\s*$/, '').trim();
+    if (!value) continue;
+    if (prop.startsWith('--')) { custom[prop] = value; continue; }
+    if (!CSS_KNOWN.has(prop) || value.includes('calc(')) { dropped++; continue; }
+    decls[prop] = value;
   }
   if (dropped) warnings.push(`style attribute: ${dropped} unsupported declaration(s) ignored`);
-  return out;
+  return { decls, custom };
 }
 
-function collectIdIndex(svg, index, depth) {
+function collectIdIndex(svg, index, ancestors, path, depth) {
   if (depth > 32) return;
   for (const ch of svg.children || []) {
     if (typeof ch !== 'object') continue;
-    if (ch.attrs.id && !index.has(ch.attrs.id)) index.set(ch.attrs.id, ch);
-    collectIdIndex(ch, index, depth + 1);
+    const p = [...path, svg];
+    if (ch.attrs.id && !index.has(ch.attrs.id)) {
+      index.set(ch.attrs.id, ch);
+      ancestors.set(ch, p);
+    }
+    collectIdIndex(ch, index, ancestors, p, depth + 1);
   }
 }
 
