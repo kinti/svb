@@ -33,7 +33,7 @@
   <div class="note">
     Compare each pair: left = original SVG, right = the <strong>.svb binary</strong> decoded live.
     v0.3 adds CSS resolution, <code>&lt;use&gt;</code>/<code>&lt;symbol&gt;</code>, real <code>&lt;text&gt;</code>,
-    clipPath/mask/pattern — and animation is coming next in this same branch.
+    clipPath/mask/pattern <em>and SMIL animation</em> — carried as typed data, script-free by construction.
   </div>
   <div class="grid">
     <div class="card">
@@ -68,7 +68,7 @@
       <div class="stage">
         <figure><img src="samples/l4-smil-anim.svb?v=1788918767" alt="animated spinner binary"><figcaption>.svb playing</figcaption></figure>
       </div>
-      <div class="bytes" data-size="l4-smil-anim.svb?v=1788918767"></div><div class="status" data-status="l4-smil-anim.svb?v=1788918767">…</div>
+      <div class="bytes" data-size="l4-smil-anim.svb"></div><div class="status" data-status="l4-smil-anim.svb">…</div>
     </div>
     <div class="card">
       <h2>clipPath + mask + pattern</h2>
@@ -89,12 +89,18 @@
     navigator.serviceWorker.register('./sw.js', { type: 'module', updateViaCache: 'none' });
     navigator.serviceWorker.addEventListener('controllerchange', () => { clearTimeout(t); res(); }, { once: true });
   });
+  // "what you download today" baseline: the original SVG + brotli (precomputed, fixed samples)
+  const SVG_BR = { 'l0-icon.svb': 176, 'l1-flower-use.svb': 356, 'l2-text.svb': 442, 'l4-smil-anim.svb': 425, 'l5-structures.svb': 585 };
   for (const el of statuses) {
     const f = el.dataset.status;
     const sizeEl = document.querySelector(`[data-size="${f}"]`);
     try {
-      const buf = await (await fetch(f + '?raw=1')).arrayBuffer(); // raw bytes via SW escape hatch
-      if (sizeEl) sizeEl.textContent = `${f} — ${buf.byteLength} bytes`;
+      const buf = await (await fetch('samples/' + f + '?raw=1')).arrayBuffer(); // raw bytes via SW escape hatch
+      if (sizeEl) {
+        const svgBr = SVG_BR[f];
+        const save = Math.round((1 - buf.byteLength / svgBr) * 100);
+        sizeEl.innerHTML = `En la red: <b>${buf.byteLength} B</b> (.svb) vs ${svgBr} B (.svg+brotli) → <b>${save}% menos</b>`;
+      }
       const head = new Uint8Array(buf).slice(0, 4);
       // then let the SW decode it into the img
       const img = el.closest('.card').querySelector('img[src*=".svb"]');
