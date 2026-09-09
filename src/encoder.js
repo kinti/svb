@@ -93,10 +93,26 @@ export function encode(svgString, opts = {}) {
     if (v !== undefined) rootStyle[k] = v;
   }
 
-  walk(svg.children, rootMatrix, rootStyle, 0, { clip: null, mask: null }, new Set());
+  // ---- v0.3 ANIM: SMIL as typed data ----
+  const animations = [];
+  const rootAnims = [];
+  const walkChildren = svg.children.filter((n) => typeof n === 'object' && (n.tag === 'animate' || n.tag === 'animateTransform'));
+  for (const a of walkChildren) {
+    const e = parseAnimEntry(a, warnings, scale);
+    if (e) { e.target = 0; e.kind2 = 'canvas'; rootAnims.push(e); }
+  }
+  const restChildren = svg.children.filter((n) => !(typeof n === 'object' && (n.tag === 'animate' || n.tag === 'animateTransform')));
+
+  walk(restChildren, rootMatrix, rootStyle, 0, { clip: null, mask: null }, new Set());
+
+  for (const s of collectStopAnims(gradients)) {
+    const e = parseAnimEntry(s.node, warnings, scale);
+    if (e) { e.target = s.stopIdx; e.kind2 = 'stop'; animations.push(e); }
+  }
+  animations.push(...rootAnims);
 
   // ---- v0.3-proto helpers: element encoding shared by shapes/text/use-expansion ----
-  function encodeElement(shape, a, m, inheritedStyle, refs, labelChildren) {
+  function encodeElement(shape, a, m, inheritedStyle, refs, labelChildren, animNodes = []) {
     if (a.opacity != null && a.opacity !== '1') warnings.push('element opacity not carried (v1)');
     if (a.filter) warnings.push('filter ignored (not carried)');
     let paintPattern = null;
@@ -127,6 +143,10 @@ export function encode(svgString, opts = {}) {
     for (const ch of labelChildren) {
       if (ch.tag === 'title') { elementLabels.push({ index: idx, name: ch.text || '', desc: '' }); labeled.add(idx); }
       else if (ch.tag === 'desc') { elementLabels.push({ index: idx, name: '', desc: ch.text || '' }); labeled.add(idx); }
+    }
+    for (const an of animNodes) {
+      const e = parseAnimEntry(an, warnings, scale);
+      if (e) { e.target = idx + 1; e.kind2 = 'element'; animations.push(e); }
     }
     return idx;
   }
@@ -173,6 +193,8 @@ export function encode(svgString, opts = {}) {
     for (const node of nodes) {
       const tag = node.tag;
       if (tag === 'title' || tag === 'desc') continue;
+      if (tag === 'animate' || tag === 'animateTransform') continue; // consumed by parent (element/group/root)
+      if (tag === 'animateMotion' || tag === 'set') { warnings.push(`<${tag}> not carried (v1)`); continue; }
       if (tag === 'g' || tag === 'a' || tag === 'switch') {
         const a = resolveAttrs(node);
         const ownRefs = {
@@ -186,7 +208,20 @@ export function encode(svgString, opts = {}) {
         for (const k of inheritableKeys) if (own[k] !== undefined) style[k] = own[k];
         let m = matrix;
         if (node.attrs.transform) m = mul(matrix, parseTransform(node.attrs.transform));
+        const start = elements.length;
         walk(node.children, m, style, depth + 1, ownRefs, visiting);
+        const end = elements.length;
+        // transform animations on a group distribute exactly to every descendant
+        for (const c of node.children) {
+          if (typeof c === 'object' && c.tag === 'animateTransform') {
+            const e = parseAnimEntry(c, warnings, scale);
+            if (e) {
+              for (let i = start; i < end; i++) animations.push({ ...e, target: i + 1, kind2: 'element', additive: 1 });
+            }
+          } else if (typeof c === 'object' && c.tag === 'animate') {
+            warnings.push(`animation on <${tag}> not carried (only transforms distribute to children)`);
+          }
+        }
         continue;
       }
       if (tag === 'use') { expandUse(node, matrix, inheritedStyle, refs, depth, visiting); continue; }
@@ -216,7 +251,11 @@ export function encode(svgString, opts = {}) {
       if (!shape) continue;
       let m = matrix;
       if (node.attrs.transform) m = mul(matrix, parseTransform(node.attrs.transform));
-      encodeElement(shape, a, m, inheritedStyle, refs, node.children);
+      const animNodes = node.children.filter((c) => typeof c === 'object' && (c.tag === 'animate' || c.tag === 'animateTransform'));
+      for (const c of node.children) {
+        if (typeof c === 'object' && (c.tag === 'animateMotion' || c.tag === 'set')) warnings.push(`<${c.tag}> not carried (v1)`);
+      }
+      encodeElement(shape, a, m, inheritedStyle, refs, node.children, animNodes);
     }
   }
 
@@ -354,10 +393,13 @@ export function encode(svgString, opts = {}) {
   const a11yChunk = writeA11yChunk(fileA11y, elementLabels);
   const metaChunk = opts.generator != null ? writeMetaChunk(opts.generator) : null;
 
+  const animChunk = animations.length ? writeAnimChunk(animations, scale) : null;
+
   // version 3 only when a v3 feature is used — plain icons stay byte-identical v2 files
   const instances = computeInstances(elements, instanceOf, scale);
   const needsV3 = elements.some((e) => e.shape.kind === 'text' || e.paintPattern != null || e.clipRef != null || e.maskRef != null)
-    || [...instances.values()].some((i) => i.rot);
+    || [...instances.values()].some((i) => i.rot)
+    || animations.length > 0;
   const version = needsV3 ? VERSION3 : VERSION2;
   const geomChunk = writeGeomChunk(elements, instanceOf, templates, scale, styleEntries, instances);
 
@@ -366,6 +408,7 @@ export function encode(svgString, opts = {}) {
   if (defChunk) payload.raw(defChunk);
   if (gradChunk) payload.raw(gradChunk);
   if (structChunk) payload.raw(structChunk);
+  if (animChunk) payload.raw(animChunk);
   payload.raw(geomChunk);
   if (a11yChunk) payload.raw(a11yChunk);
   if (metaChunk) payload.raw(metaChunk);
@@ -376,6 +419,7 @@ export function encode(svgString, opts = {}) {
   if (defChunk) flags |= FLAG.HAS_DEF;
   if (gradChunk) flags |= FLAG.HAS_GRAD;
   if (structChunk) flags |= FLAG.HAS_STRUCT;
+  if (animChunk) flags |= FLAG.HAS_ANIMATION;
   if (a11yChunk) flags |= FLAG.HAS_A11Y;
   if (opts.deflate) {
     const deflated = opts.deflate(raw);
@@ -393,7 +437,7 @@ export function encode(svgString, opts = {}) {
   bytes.set(head.toUint8Array(), 0);
   bytes.set(raw, head.bytes.length);
 
-  return { bytes, warnings, stats: { elements: elements.length, styles: styleEntries.length, templates: templates.length, gradients: gradients.length, structs: usedStructs.size, version } };
+  return { bytes, warnings, stats: { elements: elements.length, styles: styleEntries.length, templates: templates.length, gradients: gradients.length, structs: usedStructs.size, anims: animations.length, version } };
 }
 
 // ---- gradient collection ----
@@ -451,7 +495,7 @@ function addGradient(node, gradients, gradIndex, warnings) {
     const offset = off.endsWith('%') ? Math.max(0, Math.min(255, Math.round(parseFloat(off) / 100 * 255))) : Math.max(0, Math.min(255, Math.round(parseFloat(off) * 255))) || 0;
     const color = parseColor(st.attrs['stop-color'] ?? '#000000') ?? [0, 0, 0];
     const opacity = st.attrs['stop-opacity'] != null ? Math.max(0, Math.min(255, Math.round(parseFloat(st.attrs['stop-opacity']) * 255))) : 255;
-    stops.push({ offset, color, opacity });
+    stops.push({ offset, color, opacity, node: st });
   }
   if (!stops.length) { warnings.push('gradient without stops skipped'); return; }
   let matrix = null;
@@ -462,6 +506,93 @@ function addGradient(node, gradients, gradIndex, warnings) {
   const index = gradients.length;
   gradients.push({ type, units, spread: 0, coords, stops, matrix });
   if (node.attrs.id) gradIndex.set(node.attrs.id, index);
+}
+
+// SMIL → typed animation entries (v0.3-proto ANIM chunk — "not text, not JavaScript")
+const ATTR_ANIM = { opacity: 0, fill: 1, 'stop-color': 2, r: 3, cx: 4, cy: 5, x: 6, y: 7, width: 8, height: 9, 'stroke-dashoffset': 10 };
+const ANIM_ROTATE = 11, ANIM_TRANSLATE = 12, ANIM_SCALE = 13, ANIM_MORPH = 14, ANIM_STROKE = 15;
+const ANIM_SCALARS = new Set([0, 3, 4, 5, 6, 7, 8, 9, 10]);
+let stopCounter = 0;
+const stopAnims = []; // { stopIdx, node }
+
+function parseAnimEntry(node, warnings, scale) {
+  const at = node.attrs || {};
+  const isTransform = node.tag === 'animateTransform';
+  const durMs = (s) => { const m = String(s ?? '').trim().match(/^([\d.]+)(ms|s)$/); return m ? Math.round(parseFloat(m[1]) * (m[2] === 's' ? 1000 : 1)) : 0; };
+  const dur = durMs(at.dur);
+  let begin = durMs(at.begin);
+  if (String(at.begin ?? '').includes(';')) { warnings.push('begin lists not carried — first begin used'); begin = durMs(at.begin.split(';')[0]); }
+  if (at.calcMode && at.calcMode !== 'linear') warnings.push(`calcMode "${at.calcMode}" not carried — linear assumed`);
+  if (at.additive === 'sum' || at.accumulate === 'sum') warnings.push('additive/accumulate not carried — replace assumed');
+  let repeat = 0;
+  if (at.repeatCount === 'indefinite') repeat = 1;
+  else if (at.repeatCount && parseFloat(at.repeatCount) > 0) repeat = Math.min(254, Math.round(parseFloat(at.repeatCount))) + 1;
+  const freeze = at.fill === 'freeze' ? 1 : 0;
+  const keyTimes = String(at.keyTimes ?? '').split(';').map(parseFloat).filter((x) => !Number.isNaN(x));
+  const hasKT = keyTimes.length > 0;
+  const listRaw = String(at.values ?? [at.from, at.to].filter((v) => v != null).join(';')).split(';').map((s) => s.trim()).filter(Boolean);
+  if (listRaw.length < 2) { warnings.push('animation with fewer than 2 values skipped'); return null; }
+  if (listRaw.length > 1024) { warnings.push('animation with more than 1024 values skipped'); return null; }
+
+  const hex2u24 = (s) => { const c = parseColor(s); return c ? (c[0] << 16) | (c[1] << 8) | c[2] : null; };
+  const entry = { dur, begin, repeat, freeze, hasKT, keyTimes, values: [], kind: 'scalar', attr: 0, target: 0 };
+  const typeMap = { rotate: ANIM_ROTATE, translate: ANIM_TRANSLATE, scale: ANIM_SCALE };
+  const enumId = isTransform ? typeMap[at.type] : ATTR_ANIM[at.attributeName] ?? (at.attributeName === 'stroke' ? ANIM_STROKE : at.attributeName === 'd' ? ANIM_MORPH : undefined);
+  if (enumId === undefined) { warnings.push(`<${node.tag} ${isTransform ? at.type : at.attributeName}> not carried (v1)`); return null; }
+  entry.attr = enumId;
+  try {
+    if (enumId === ANIM_ROTATE || enumId === ANIM_TRANSLATE || enumId === ANIM_SCALE) {
+      entry.kind = enumId === ANIM_ROTATE ? 'rot' : enumId === ANIM_TRANSLATE ? 'tr' : 'sc';
+      entry.values = listRaw.map((s) => s.split(/[\s,]+/).map(parseFloat));
+      if (enumId === ANIM_SCALE) {
+        if (entry.values.some((v) => v.length > 1)) warnings.push('non-uniform scale not carried — uniform assumed');
+        entry.values = entry.values.map((v) => [v[0]]);
+      }
+      for (const v of entry.values) if (v.some((x) => !Number.isFinite(x))) throw new Error('bad values');
+    } else if (enumId === 1 || enumId === ANIM_STROKE || enumId === 2) {
+      entry.kind = 'rgb';
+      entry.values = listRaw.map(hex2u24);
+      if (entry.values.some((v) => v == null)) throw new Error('bad color values');
+    } else if (enumId === ANIM_MORPH) {
+      entry.kind = 'morph';
+      entry.values = listRaw.map((d) => parsePathData(d));
+      const sig = JSON.stringify(entry.values[0].map((s) => s.cmd));
+      if (entry.values.some((kf) => JSON.stringify(kf.map((s) => s.cmd)) !== sig)) {
+        warnings.push('path morph with mismatched structure not carried (v1)');
+        return null;
+      }
+      if (entry.values.some((kf) => kf.some((seg) => seg.arc))) {
+        warnings.push('path morph with arcs not carried (v1)');
+        return null;
+      }
+    } else {
+      entry.kind = 'scalar';
+      entry.values = listRaw.map((s) => Math.round(parseFloat(s) * scale));
+      if (entry.values.some((v) => !Number.isFinite(v))) throw new Error('bad values');
+    }
+  } catch (e) {
+    warnings.push(`animation values invalid — skipped (${e.message})`);
+    return null;
+  }
+  return entry;
+}
+
+function collectStopAnims(gradients) {
+  let stopIdx = 0;
+  const out = [];
+  for (const g of gradients) {
+    for (const st of g.stops) {
+      if (st.node) {
+        for (const c of st.node.children || []) {
+          if (typeof c === 'object' && c.tag === 'animate') {
+            out.push({ stopIdx, node: c });
+          }
+        }
+      }
+      stopIdx++;
+    }
+  }
+  return out;
 }
 
 // ---- v0.3-proto: CSS static resolution (CSS never enters the format) ----
@@ -841,6 +972,42 @@ function writeGeomChunk(elements, instanceOf, templates, scale, styleEntries, in
 
 function shapeTypeByte(kind) {
   return ({ rect: SHAPE.RECT, circle: SHAPE.CIRCLE, ellipse: SHAPE.ELLIPSE, line: SHAPE.LINE, polyline: SHAPE.POLYLINE, polygon: SHAPE.POLYGON, path: SHAPE.PATH, text: SHAPE.TEXT })[kind];
+}
+
+// ---- v0.3: ANIM chunk (declarative animation as typed data) ----
+
+function writeAnimChunk(entries, scale) {
+  const w = new ByteWriter();
+  const body = new ByteWriter();
+  body.varuint(entries.length);
+  for (const e of entries) {
+    body.varuint(e.target);
+    body.u8(e.attr);
+    body.varuint(e.dur).varuint(e.begin).u8(e.repeat).u8((e.hasKT ? 1 : 0) | (e.freeze ? 2 : 0) | ((e.additive ? 1 : 0) << 2));
+    body.varuint(e.values.length);
+    if (e.hasKT) for (const t of e.keyTimes) body.u8(Math.max(0, Math.min(255, Math.round(t * 255))));
+    if (e.kind === 'scalar') for (const v of e.values) body.varint(v);
+    else if (e.kind === 'rgb') for (const v of e.values) body.u24(v);
+    else if (e.kind === 'rot') for (const v of e.values) { body.varint(Math.round(v[0])).varint(Math.round((v[1] || 0) * scale)).varint(Math.round((v[2] || 0) * scale)); }
+    else if (e.kind === 'tr') for (const v of e.values) { body.varint(Math.round(v[0] * scale)).varint(Math.round((v[1] || 0) * scale)); }
+    else if (e.kind === 'sc') for (const v of e.values) body.varint(Math.round(v[0] * scale));
+    else if (e.kind === 'morph') {
+      body.varuint(e.values[0].length); // segsPerKf — uniform (checked at parse)
+      for (const seg of e.values[0]) body.u8(seg.cmd.charCodeAt(0));
+      let prev = null;
+      for (const kf of e.values) {
+        for (let s = 0; s < kf.length; s++) {
+          const flat = kf[s].pts.flat().map((x) => Math.round(x * scale));
+          const pf = prev ? prev[s].pts.flat().map((x) => Math.round(x * scale)) : null;
+          for (let k = 0; k < flat.length; k++) body.varint(pf ? flat[k] - pf[k] : flat[k]);
+        }
+        prev = kf;
+      }
+    }
+  }
+  const b = body.toUint8Array();
+  w.u8(CHUNK.ANIM).varuint(b.length).raw(b);
+  return w.toUint8Array();
 }
 
 // ---- v0.3: STRUCT chunk (clipPath / mask / pattern content trees) ----

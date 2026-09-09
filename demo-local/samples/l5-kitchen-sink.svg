@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 240">
+<title>Todo a la vez</title>
+<style>.g{filter:url(#blur)} @keyframes k{to{transform:translateX(300px)}}</style>
+<defs>
+ <filter id="blur"><feGaussianBlur stdDeviation="3"/></filter>
+ <linearGradient id="lg"><stop offset="0" stop-color="#339af0"/><stop offset="1" stop-color="#1c7ed6"/></linearGradient>
+ <clipPath id="cp"><circle cx="100" cy="80" r="60"/></clipPath>
+ <mask id="m"><rect x="220" y="20" width="160" height="120" fill="#fff"/><circle cx="300" cy="80" r="40" fill="#000"/></mask>
+</defs>
+<g clip-path="url(#cp)"><rect x="40" y="20" width="120" height="120" fill="url(#lg)"><animate attributeName="x" values="40;60;40" dur="3s" repeatCount="indefinite"/></rect></g>
+<g mask="url(#m)" filter="url(#blur)"><rect x="220" y="20" width="160" height="120" fill="#12b886"/></g>
+<image href="photo.png" x="40" y="150" width="80" height="80"/>
+<text x="140" y="180" font-family="Helvetica" font-size="20" fill="#333">Texto animado</text>
+<foreignObject x="140" y="190" width="200" height="40"><div xmlns="http://www.w3.org/1999/xhtml">HTML embebido</div></foreignObject>
+<rect x="0" y="230" width="40" height="10" fill="#f08c00"><animateTransform attributeName="transform" type="translate" from="0 0" to="360 0" dur="5s" repeatCount="indefinite"/></rect>
+<script>alert("xss")</script>
+</svg>

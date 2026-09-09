@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SVB v0.3-proto — local demo</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #21201d; background: #f5f0e6; }
+  header { background: #7a1f2b; color: #f5f0e6; padding: 1.2rem 2rem; }
+  header h1 { margin: 0 0 .3rem; font-size: 1.4rem; }
+  header p { margin: 0; opacity: .9; font-size: .95rem; }
+  main { max-width: 1100px; margin: 0 auto; padding: 1.5rem 2rem 3rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.2rem; }
+  .card { background: #fff; border-radius: 10px; padding: 1rem; box-shadow: 0 1px 4px rgba(0,0,0,.12); }
+  .card h2 { font-size: 1rem; margin: 0 0 .2rem; }
+  .card p { font-size: .85rem; color: #555; margin: .2rem 0 .8rem; }
+  .stage { display: flex; gap: .8rem; align-items: center; justify-content: center; min-height: 170px; background: #faf8f2; border-radius: 8px; padding: .6rem; }
+  .stage figure { margin: 0; text-align: center; }
+  .stage img { max-width: 140px; max-height: 140px; }
+  .stage figcaption { font-size: .7rem; color: #888; }
+  .bytes { font-size: .75rem; color: #7a1f2b; font-weight: 600; }
+  .status { font-size: .8rem; margin-top: .5rem; color: #070; font-weight: 600; }
+  .note { background: #fff; border-left: 4px solid #7a1f2b; padding: .8rem 1rem; border-radius: 6px; font-size: .9rem; margin: 1.2rem 0; }
+  footer { text-align: center; font-size: .8rem; color: #777; padding: 1rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SVB v0.3-proto — LOCAL demo (branch v03-proto)</h1>
+  <p>Every image below is a binary <code>.svb</code> decoded to SVG by the Service Worker, in your browser, right now.</p>
+</header>
+<main>
+  <div class="note">
+    Compare each pair: left = original SVG, right = the <strong>.svb binary</strong> decoded live.
+    v0.3 adds CSS resolution, <code>&lt;use&gt;</code>/<code>&lt;symbol&gt;</code>, real <code>&lt;text&gt;</code>,
+    clipPath/mask/pattern — and animation is coming next in this same branch.
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h2>Plain icon (v2-compat)</h2>
+      <p>A v0.2 file stays byte-identical: version 2, same grammar.</p>
+      <div class="stage">
+        <figure><img src="samples/l0-icon.svg" alt="pin original"><figcaption>svg</figcaption></figure>
+        <figure><img src="samples/l0-icon.svb" alt="pin binary"><figcaption>.svb</figcaption></figure>
+      </div>
+      <div class="bytes" data-size="l0-icon.svb"></div><div class="status" data-status="l0-icon.svb">…</div>
+    </div>
+    <div class="card">
+      <h2>use/defs + gradients (24 petals)</h2>
+      <p>Was the 0→100 killer: 24 <code>&lt;use&gt;</code> dropped in v0.2. Now: expanded, templated, rotation instances.</p>
+      <div class="stage">
+        <figure><img src="samples/l1-original.svg" alt="flower original"><figcaption>svg</figcaption></figure>
+        <figure><img src="samples/l1-flower-use.svb" alt="flower binary"><figcaption>.svb</figcaption></figure>
+      </div>
+      <div class="bytes" data-size="l1-flower-use.svb"></div><div class="status" data-status="l1-flower-use.svb">…</div>
+    </div>
+    <div class="card">
+      <h2>Real text</h2>
+      <p>ROSITA as typed data — font, weight, anchor — escaped, script-free by construction.</p>
+      <div class="stage">
+        <figure><img src="samples/l2-text.svb" alt="text binary"><figcaption>.svb</figcaption></figure>
+      </div>
+      <div class="bytes" data-size="l2-text.svb"></div><div class="status" data-status="l2-text.svb">…</div>
+    </div>
+    <div class="card">
+      <h2>SMIL animation (NEW in this build)</h2>
+      <p>The spinner rotates, the dot pulses, gradient colors cycle — carried as typed data in the ANIM chunk. Watch it move.</p>
+      <div class="stage">
+        <figure><img src="samples/l4-smil-anim.svb?v=1788918767" alt="animated spinner binary"><figcaption>.svb playing</figcaption></figure>
+      </div>
+      <div class="bytes" data-size="l4-smil-anim.svb?v=1788918767"></div><div class="status" data-status="l4-smil-anim.svb?v=1788918767">…</div>
+    </div>
+    <div class="card">
+      <h2>clipPath + mask + pattern</h2>
+      <p>The kitchen-sink file: clip, mask and pattern paint survive as STRUCT chunks.</p>
+      <div class="stage">
+        <figure><img src="samples/l5-structures.svb" alt="structures binary"><figcaption>.svb</figcaption></figure>
+      </div>
+      <div class="bytes" data-size="l5-structures.svb"></div><div class="status" data-status="l5-structures.svb">…</div>
+    </div>
+  </div>
+</main>
+<footer>MIT · Jesús Quintana · local prototype — not published</footer>
+<script type="module">
+  const statuses = document.querySelectorAll('[data-status]');
+  await new Promise((res) => {
+    if (navigator.serviceWorker.controller) return res();
+    const t = setTimeout(res, 4000);
+    navigator.serviceWorker.register('./sw.js', { type: 'module', updateViaCache: 'none' });
+    navigator.serviceWorker.addEventListener('controllerchange', () => { clearTimeout(t); res(); }, { once: true });
+  });
+  for (const el of statuses) {
+    const f = el.dataset.status;
+    const sizeEl = document.querySelector(`[data-size="${f}"]`);
+    try {
+      const buf = await (await fetch(f + '?raw=1')).arrayBuffer(); // raw bytes via SW escape hatch
+      if (sizeEl) sizeEl.textContent = `${f} — ${buf.byteLength} bytes`;
+      const head = new Uint8Array(buf).slice(0, 4);
+      // then let the SW decode it into the img
+      const img = el.closest('.card').querySelector('img[src*=".svb"]');
+      img.decode().then(() => { el.textContent = '✓ decoded by Service Worker'; })
+        .catch(() => { el.textContent = '✗ decode failed'; el.style.color = '#b00'; });
+    } catch (e) {
+      el.textContent = '✗ ' + e.message; el.style.color = '#b00';
+    }
+  }
+</script>
+</body>
+</html>

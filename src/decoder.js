@@ -46,6 +46,7 @@ export function decode(bytes, opts = {}) {
   const templates = [];   // v0.2: { id, elements }
   const gradients = [];   // v0.2: gradient objects
   const structures = [];  // v0.3: { kind, w, h, units, elements }
+  const animations = [];  // v0.3: typed ANIM entries
   const elements = [];
   let a11y = null;
   let meta = {};
@@ -64,6 +65,7 @@ export function decode(bytes, opts = {}) {
       case CHUNK.DEF: readDefChunk(body, templates, scale, version); break;
       case CHUNK.GRAD: readGradChunk(body, gradients); break;
       case CHUNK.STRUCT: readStructChunk(body, structures, scale, version); break;
+      case CHUNK.ANIM: readAnimChunk(body, animations); break;
       default: /* EXT: skip (forward compatible) */ break;
     }
   }
@@ -102,6 +104,17 @@ export function decode(bytes, opts = {}) {
   for (const t of templates) for (const el of t.elements) checkStructRef(el);
   for (const s of structures) for (const el of s.elements) checkStructRef(el);
 
+  // ANIM target integrity: 0 = canvas · attr 2 = stop index · otherwise element index+1
+  let totalStops = 0;
+  for (const g of gradients) totalStops += g.stops.length;
+  for (const a of animations) {
+    if (a.attr === 2) {
+      if (a.target >= totalStops) throw new Error(`animation references unknown gradient stop ${a.target} — rejecting file`);
+    } else if (a.target !== 0) {
+      if (a.target > elements.length) throw new Error(`animation references unknown element ${a.target} — rejecting file`);
+    }
+  }
+
   // INV-14: template-bomb budget (checked BEFORE any expansion)
   let expansion = elements.length;
   for (const el of elements) {
@@ -113,8 +126,8 @@ export function decode(bytes, opts = {}) {
   }
 
   return {
-    svg: buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradients, structures),
-    meta: { version, width, height, scale, elements: elements.length, hasA11y: !!a11y, generator: meta.generator ?? null },
+    svg: buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradients, structures, animations),
+    meta: { version, width, height, scale, elements: elements.length, hasA11y: !!a11y, hasAnimation: animations.length > 0, generator: meta.generator ?? null },
   };
 }
 
@@ -437,9 +450,117 @@ function readStructChunk(r, structures, scale, version) {
   }
 }
 
+// ---- v0.3: ANIM (declarative animation as typed data) ----
+
+function readAnimChunk(r, animations) {
+  const count = r.varuint();
+  ensureAvailable(r, count, 'ANIM count');
+  for (let i = 0; i < count; i++) {
+    const target = r.varuint();
+    const attr = r.u8();
+    if (attr > 15) throw new Error(`unknown animation attribute ${attr} — rejecting file`);
+    const dur = r.varuint();
+    const begin = r.varuint();
+    const repeat = r.u8();
+    const flags = r.u8();
+    const hasKT = !!(flags & 1);
+    const freeze = !!(flags & 2);
+    const additive = !!(flags & 4);
+    const kind = attr === 1 || attr === 2 || attr === 15 ? 'rgb' : attr === 11 ? 'rot' : attr === 12 ? 'tr' : attr === 13 ? 'sc' : attr === 14 ? 'morph' : 'scalar';
+    const cnt = r.varuint();
+    if (cnt > 1024) throw new Error('animation value count > 1024 — rejecting file (norm.)');
+    let keyTimes = null;
+    if (hasKT) {
+      ensureAvailable(r, cnt, 'animation keyTimes');
+      keyTimes = [];
+      for (let k = 0; k < cnt; k++) keyTimes.push(r.u8());
+    }
+    ensureAvailable(r, cnt, 'animation values');
+    const values = [];
+    if (kind === 'scalar') for (let k = 0; k < cnt; k++) values.push(r.varint() / 64);
+    else if (kind === 'rgb') { ensureAvailable(r, cnt * 3, 'animation colors'); for (let k = 0; k < cnt; k++) values.push(r.u24()); }
+    else if (kind === 'rot') { ensureAvailable(r, cnt * 3, 'animation rotations'); for (let k = 0; k < cnt; k++) values.push([r.varint(), r.varint() / 64, r.varint() / 64]); }
+    else if (kind === 'tr') { ensureAvailable(r, cnt * 2, 'animation translations'); for (let k = 0; k < cnt; k++) values.push([r.varint() / 64, r.varint() / 64]); }
+    else if (kind === 'sc') { ensureAvailable(r, cnt, 'animation scales'); for (let k = 0; k < cnt; k++) values.push([r.varint() / 64]); }
+    else {
+      // path morph: segment structure is written once — keyframes are pure deltas
+      const segsPerKf = r.varuint();
+      if (segsPerKf > 4096) throw new Error('morph segment count > 4096 — rejecting file (norm.)');
+      ensureAvailable(r, segsPerKf, 'morph commands');
+      const cmds = [];
+      const ARITY = { M: 1, L: 1, C: 3, Q: 2, Z: 0 };
+      for (let s = 0; s < segsPerKf; s++) {
+        const cmdChar = String.fromCharCode(r.u8());
+        if (!(cmdChar in ARITY)) throw new Error(`illegal command "${cmdChar}" in morph — arcs not carried, rejecting file (norm.)`);
+        cmds.push(cmdChar);
+      }
+      let prev = null;
+      for (let k = 0; k < cnt; k++) {
+        const kf = [];
+        for (let s = 0; s < segsPerKf; s++) {
+          const cmdChar = cmds[s];
+          const nPts = ARITY[cmdChar];
+          const pts = [];
+          for (let p = 0; p < nPts; p++) {
+            const dx = r.varint(), dy = r.varint();
+            const base = prev ? prev[s].pts[p] : [0, 0];
+            pts.push([base[0] + dx / 64, base[1] + dy / 64]);
+          }
+          kf.push({ cmd: cmdChar, pts });
+        }
+        prev = kf;
+        values.push(kf);
+      }
+    }
+    animations.push({ target, attr, dur, begin, repeat, freeze, additive, keyTimes, values, kind });
+  }
+}
+
 // ---- SVG emission ----
 
-function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradients, structures) {
+function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradients, structures, animations) {
+  const ANIM_NAME = { 0: 'opacity', 1: 'fill', 2: 'stop-color', 3: 'r', 4: 'cx', 5: 'cy', 6: 'x', 7: 'y', 8: 'width', 9: 'height', 10: 'stroke-dashoffset', 14: 'd', 15: 'stroke' };
+  const secs = (ms) => `${+(ms / 1000).toFixed(3)}s`;
+  function animMarkup(entries) {
+    return entries.map((a) => {
+      const parts = [];
+      let valueStrings;
+      if (a.kind === 'rgb') valueStrings = a.values.map((v) => hex([(v >> 16) & 255, (v >> 8) & 255, v & 255]));
+      else if (a.kind === 'rot') valueStrings = a.values.map((v) => `${Math.round(v[0])} ${num(v[1])} ${num(v[2])}`);
+      else if (a.kind === 'tr') valueStrings = a.values.map((v) => `${num(v[0])} ${num(v[1] || 0)}`);
+      else if (a.kind === 'sc') valueStrings = a.values.map((v) => num(v[0]));
+      else if (a.kind === 'morph') valueStrings = a.values.map((kf) => esc(serializePathData(kf)));
+      else valueStrings = a.values.map((v) => num(v));
+      if (a.attr === 11 || a.attr === 12 || a.attr === 13) {
+        parts.push(`<animateTransform attributeName="transform" type="${{ 11: 'rotate', 12: 'translate', 13: 'scale' }[a.attr]}"`);
+      } else {
+        parts.push(`<animate attributeName="${ANIM_NAME[a.attr]}"`);
+      }
+      parts.push(`values="${esc(valueStrings.join(';'))}"`);
+      parts.push(`dur="${secs(a.dur)}"`);
+      if (a.begin > 0) parts.push(`begin="${secs(a.begin)}"`);
+      if (a.additive) parts.push('additive="sum"');
+      if (a.repeat === 1) parts.push('repeatCount="indefinite"');
+      else if (a.repeat > 1) parts.push(`repeatCount="${a.repeat - 1}"`);
+      if (a.freeze) parts.push('fill="freeze"');
+      if (a.keyTimes) parts.push(`keyTimes="${a.keyTimes.map((t) => num(t / 255)).join(';')}"`);
+      return parts.join(' ') + '/>';
+    }).join('');
+  }
+  const animByTarget = new Map();   // element targets (idx+1)
+  const stopAnimByStop = new Map(); // attr 2 → stop index
+  const canvasAnims = [];
+  for (const a of animations) {
+    if (a.attr === 2) {
+      if (!stopAnimByStop.has(a.target)) stopAnimByStop.set(a.target, []);
+      stopAnimByStop.get(a.target).push(a);
+    } else if (a.target === 0) {
+      canvasAnims.push(a);
+    } else {
+      if (!animByTarget.has(a.target)) animByTarget.set(a.target, []);
+      animByTarget.get(a.target).push(a);
+    }
+  }
   const labelMap = new Map();
   if (a11y) for (const l of a11y.labels) labelMap.set(l.index, l);
 
@@ -472,6 +593,8 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
       const rot = el.shape.rotate;
       const R = rot ? rotMatrix(rot.deg) : null;
       const X = el.shape.matrix ?? [1, 0, 0, 1, el.shape.tx, el.shape.ty];
+      const instAnims = animByTarget.get(idx + 1);
+      const instAnimInner = instAnims ? animMarkup(instAnims) : '';
       for (const te of tmpl.elements) {
         const st = te.inline ?? styleTable[te.styleIndex] ?? {};
         const attrs = elementAttrs(te, st);
@@ -497,6 +620,9 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
           // translate-only instance: bake the offset into the coordinates
           inner = shapeSvg(translateShape(te.shape, el.shape.tx, el.shape.ty), attrs);
         }
+        if (instAnimInner) {
+          inner = inner.replace(/\/>$/, '>' + instAnimInner + '</' + te.shape.kind + '>');
+        }
         body.push(wrap(inner));
       }
       return;
@@ -510,10 +636,15 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
     const inner = [];
     if (label?.name) inner.push(`<title>${esc(label.name)}</title>`);
     if (label?.desc) inner.push(`<desc>${esc(label.desc)}</desc>`);
+    const anims = animByTarget.get(idx + 1);
+    const animInner = anims ? animMarkup(anims) : '';
     if (el.shape.kind === 'text') {
-      body.push(inner.length ? `<g>${open}${inner.join('')}</g>` : open);
+      const withAnim = animInner ? open.replace(/<\/text>$/, animInner + '</text>') : open;
+      body.push(inner.length ? `<g>${withAnim}${inner.join('')}</g>` : withAnim);
+    } else if (inner.length || animInner) {
+      body.push(open.slice(0, -2) + '>' + inner.join('') + animInner + `</${el.shape.kind}>`);
     } else {
-      body.push(inner.length ? open.slice(0, -2) + '>' + inner.join('') + `</${el.shape.kind}>` : open);
+      body.push(open);
     }
   });
 
@@ -532,6 +663,7 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
     else structDefs.push(`<pattern id="svbp${i}" patternUnits="${s.units === 1 ? 'userSpaceOnUse' : 'objectBoundingBox'}" width="${num(s.w)}" height="${num(s.h)}">${parts}</pattern>`);
   });
 
+  let stopCounter = 0;
   let defs = '';
   if (usedGrads.size || structDefs.length) {
     const parts = structDefs;
@@ -547,9 +679,12 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
         attrs.push(`cx="${num(g.coords[0])}" cy="${num(g.coords[1])}" r="${num(g.coords[2])}"`);
       }
       if (g.matrix) attrs.push(`gradientTransform="matrix(${g.matrix.map(num).join(' ')})"`);
-      const stops = g.stops.map((s) =>
-        `<stop offset="${num(s.offset)}" stop-color="${hex(s.color)}"${s.opacity < 1 ? ` stop-opacity="${num(s.opacity)}"` : ''}/>`
-      ).join('');
+      const stops = g.stops.map((s) => {
+        const self = `<stop offset="${num(s.offset)}" stop-color="${hex(s.color)}"${s.opacity < 1 ? ` stop-opacity="${num(s.opacity)}"` : ''}`;
+        const sa = stopAnimByStop.get(stopCounter);
+        stopCounter++;
+        return sa ? self + '>' + animMarkup(sa) + '</stop>' : self + '/>';
+      }).join('');
       parts.push(`<${kind} ${attrs.join(' ')}>${stops}</${kind}>`);
     }
     defs = `<defs>${parts.join('')}</defs>`;
@@ -560,7 +695,13 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
   if (defs) out.push(defs);
   if (a11y?.name) out.push(`<title>${esc(a11y.name)}</title>`);
   if (a11y?.desc) out.push(`<desc>${esc(a11y.desc)}</desc>`);
-  out.push(...body);
+  if (canvasAnims.length) {
+    out.push(`<g>${animMarkup(canvasAnims)}`);
+    out.push(...body);
+    out.push('</g>');
+  } else {
+    out.push(...body);
+  }
   out.push('</svg>');
   return out.join('');
 }

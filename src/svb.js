@@ -100,6 +100,7 @@ export class ByteWriter {
   varuint(n) { writeVarUint(this.bytes, n); return this; }
   varint(n) { writeVarInt(this.bytes, n); return this; }
   rgb24(r, g, b) { this.bytes.push(r & 0xff, g & 0xff, b & 0xff); return this; }
+  u24(v) { this.bytes.push((v >> 16) & 255, (v >> 8) & 255, v & 255); return this; }
   lenpfxUtf8(s) {
     const enc = new TextEncoder().encode(String(s ?? ''));
     this.varuint(enc.length);
@@ -126,6 +127,7 @@ export class ByteReader {
     this.pos += n;
     return s;
   }
+  u24() { return (this.u8() << 16) | (this.u8() << 8) | this.u8(); }
   varuint() { const [v, p] = readVarUint(this.buf, this.pos); this.pos = p; return v; }
   varint() { const [v, p] = readVarInt(this.buf, this.pos); this.pos = p; return v; }
   lenpfxUtf8() { const n = this.varuint(); return this.dec.decode(this.bytes(n)); }
