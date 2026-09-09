@@ -6,7 +6,7 @@
 // gradient vocabulary validation.
 
 import {
-  MAGIC, VERSION2, FLAG, CHUNK, SHAPE, CMD,
+  MAGIC, VERSION2, VERSION3, FLAG, CHUNK, SHAPE, CMD,
   ByteWriter, parseColor, toHex, toFixed, MAX_INPUT, VARUINT_MAX,
 } from './svb.js';
 import { parseXml } from './xml.js';
@@ -17,7 +17,7 @@ const SKIP_TAGS = new Set([
   'defs', 'style', 'script', 'metadata', 'symbol', 'clipPath', 'mask', 'pattern',
   'linearGradient', 'radialGradient', 'filter', 'marker',
 ]);
-const UNSUPPORTED_WARN = new Set(['use', 'text', 'image', 'tspan', 'textPath', 'foreignObject']);
+const UNSUPPORTED_WARN = new Set(['use', 'image', 'tspan', 'textPath', 'foreignObject']);
 const MAX_DEPTH = 64;
 
 export function encode(svgString, opts = {}) {
@@ -51,90 +51,172 @@ export function encode(svgString, opts = {}) {
   const gradients = [];         // gradient objects in parse order
   collectGradients(svg, gradients, gradIndex, warnings, 0);
 
+  // ---- v0.3-proto: CSS resolution, use/symbol index, structures pre-pass ----
+  const cssRules = collectCssRules(svg, warnings);
+  const idIndex = new Map();
+  collectIdIndex(svg, idIndex, 0);
+  const structs = collectStructures(svg, warnings);
+  const usedStructs = new Set();
+  const structRef = (a, attrName, kind, what) => {
+    const v = a[attrName];
+    if (!v) return null;
+    const m = /url\(#([^)]+)\)/.exec(v);
+    if (!m) return null;
+    const i = structs.indexById.get(m[1]);
+    if (i == null || structs.list[i].kind !== kind) {
+      warnings.push(`${what} reference "${v}" not resolvable — ignored`);
+      return null;
+    }
+    usedStructs.add(i);
+    return i;
+  };
+
+  // SVG precedence: presentation attributes < stylesheet < style="" attribute
+  const resolveAttrs = (node) => {
+    if (!cssRules.length && !node.attrs.style) return node.attrs;
+    const merged = { ...node.attrs };
+    for (const r of cssRules) if (r.matches(node)) Object.assign(merged, r.decls);
+    if (node.attrs.style) Object.assign(merged, parseInlineStyle(node.attrs.style, warnings));
+    return merged;
+  };
+
   // ---- walk the tree ----
-  const elements = [];        // { shape, styleIndex, matrix }
+  const elements = [];        // { shape, styleIndex, matrix, clipRef?, maskRef?, paintPattern? }
   const styleEntries = [];
   const styleIndex = new Map();
   const elementLabels = [];
   const labeled = new Set();
-
   const inheritableKeys = ['fill', 'fillOpacity', 'stroke', 'strokeOpacity', 'strokeWidth', 'lineCap', 'lineJoin', 'dash', 'evenodd'];
+
   const rootStyle = { fill: '#000000', fillOpacity: 1, stroke: null, strokeOpacity: 1, strokeWidth: 1, lineCap: 'butt', lineJoin: 'miter', dash: null, evenodd: false };
-  if (svg.attrs.style) warnings.push('style attribute ignored (v0.1: presentation attributes only)');
-  for (const [k, v] of Object.entries(readPresentationAttrs(svg.attrs, warnings, gradIndex))) {
+  for (const [k, v] of Object.entries(readPresentationAttrs(resolveAttrs(svg), warnings, gradIndex))) {
     if (v !== undefined) rootStyle[k] = v;
   }
 
-  walk(svg.children, rootMatrix, rootStyle, 0);
+  walk(svg.children, rootMatrix, rootStyle, 0, { clip: null, mask: null }, new Set());
 
-  function walk(nodes, matrix, inheritedStyle, depth) {
+  // ---- v0.3-proto helpers: element encoding shared by shapes/text/use-expansion ----
+  function encodeElement(shape, a, m, inheritedStyle, refs, labelChildren) {
+    if (a.opacity != null && a.opacity !== '1') warnings.push('element opacity not carried (v1)');
+    if (a.filter) warnings.push('filter ignored (not carried)');
+    let paintPattern = null;
+    const a2 = { ...a };
+    const fillRef = a2.fill && /url\(#([^)]+)\)/.exec(a2.fill);
+    if (fillRef) {
+      const pi = structs.indexById.get(fillRef[1]);
+      if (pi != null && structs.list[pi].kind === 'pattern') {
+        paintPattern = pi;
+        usedStructs.add(pi);
+        a2.fill = undefined; // paint comes from the sentinel, not the style entry
+      }
+    }
+    const own = readPresentationAttrs(a2, warnings, gradIndex);
+    const style = { ...inheritedStyle };
+    for (const k of inheritableKeys) if (own[k] !== undefined) style[k] = own[k];
+    const key = styleKey(style);
+    let sIdx = styleIndex.get(key);
+    if (sIdx === undefined) {
+      sIdx = styleEntries.length;
+      styleEntries.push(style);
+      styleIndex.set(key, sIdx);
+    }
+    const clipRef = refs.clip ?? structRef(a, 'clip-path', 'clipPath', 'clip-path');
+    const maskRef = refs.mask ?? structRef(a, 'mask', 'mask', 'mask');
+    const idx = elements.length;
+    elements.push({ shape, styleIndex: sIdx, matrix: m, clipRef, maskRef, paintPattern });
+    for (const ch of labelChildren) {
+      if (ch.tag === 'title') { elementLabels.push({ index: idx, name: ch.text || '', desc: '' }); labeled.add(idx); }
+      else if (ch.tag === 'desc') { elementLabels.push({ index: idx, name: '', desc: ch.text || '' }); labeled.add(idx); }
+    }
+    return idx;
+  }
+
+  function expandUse(node, matrix, inheritedStyle, refs, depth, visiting) {
+    if (depth > MAX_DEPTH) { warnings.push('use nesting too deep — skipped'); return; }
+    const href = node.attrs.href || node.attrs['xlink:href'];
+    if (!href || !href.startsWith('#')) { warnings.push('<use> without a #href target skipped'); return; }
+    if (visiting.has(href)) { warnings.push(`<use> cycle at ${href} — skipped`); return; }
+    const target = idIndex.get(href.slice(1));
+    if (!target) { warnings.push(`<use> target ${href} not found — skipped`); return; }
+    const nextVisiting = new Set(visiting); nextVisiting.add(href);
+    const nu = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : 0; };
+    let m = matrix;
+    if (node.attrs.transform) m = mul(m, parseTransform(node.attrs.transform));
+    const tx = nu(node.attrs.x), ty = nu(node.attrs.y);
+    if (tx || ty) m = mul(m, T([tx, ty]));
+    // use presentation attributes override the target's own (SVG semantics)
+    const usePaint = {};
+    for (const k of ['fill', 'stroke', 'stroke-width', 'opacity', 'fill-opacity', 'stroke-opacity']) {
+      if (node.attrs[k] !== undefined) usePaint[k] = node.attrs[k];
+    }
+    const a = { ...resolveAttrs(target), ...usePaint };
+    if (target.tag === 'symbol' && target.attrs.viewBox) {
+      warnings.push(`symbol ${href}: viewBox scaling approximated (translate only)`);
+    }
+    if (target.tag === 'g' || target.tag === 'a' || target.tag === 'switch' || target.tag === 'symbol') {
+      const own = readPresentationAttrs(a, warnings, gradIndex);
+      const st = { ...inheritedStyle };
+      for (const k of inheritableKeys) if (own[k] !== undefined) st[k] = own[k];
+      walk(target.children, m, st, depth + 1, refs, nextVisiting);
+    } else if (SUPPORTED_SHAPES.has(target.tag)) {
+      const shape = buildShape(target.tag, a, warnings);
+      if (shape) encodeElement(shape, a, m, inheritedStyle, refs, []);
+    } else if (target.tag === 'use') {
+      expandUse(target, m, inheritedStyle, refs, depth + 1, nextVisiting);
+    } else if (target.tag !== 'linearGradient' && target.tag !== 'radialGradient' && target.tag !== 'clipPath' && target.tag !== 'mask' && target.tag !== 'pattern') {
+      warnings.push(`<use> target ${href} is <${target.tag}> — not renderable content`);
+    }
+  }
+
+  function walk(nodes, matrix, inheritedStyle, depth, refs, visiting) {
     if (depth > MAX_DEPTH) { warnings.push(`nesting deeper than ${MAX_DEPTH} skipped`); return; }
     for (const node of nodes) {
       const tag = node.tag;
       if (tag === 'title' || tag === 'desc') continue;
       if (tag === 'g' || tag === 'a' || tag === 'switch') {
-        if (node.attrs.style) warnings.push('style attribute ignored (v0.1: presentation attributes only)');
-        if (node.attrs.mask || node.attrs['clip-path'] || node.attrs.filter) warnings.push(`<${tag}> mask/clip/filter ignored`);
-        const own = readPresentationAttrs(node.attrs, warnings, gradIndex);
+        const a = resolveAttrs(node);
+        const ownRefs = {
+          clip: structRef(a, 'clip-path', 'clipPath', 'clip-path') ?? refs.clip,
+          mask: structRef(a, 'mask', 'mask', 'mask') ?? refs.mask,
+        };
+        if (a.filter) warnings.push(`<${tag}> filter ignored (not carried)`);
+        if (a.opacity != null && a.opacity !== '1') warnings.push('group opacity not carried (v1)');
+        const own = readPresentationAttrs(a, warnings, gradIndex);
         const style = { ...inheritedStyle };
         for (const k of inheritableKeys) if (own[k] !== undefined) style[k] = own[k];
         let m = matrix;
         if (node.attrs.transform) m = mul(matrix, parseTransform(node.attrs.transform));
-        walk(node.children, m, style, depth + 1);
+        walk(node.children, m, style, depth + 1, ownRefs, visiting);
         continue;
       }
-      if (tag === 'defs') {
-        // gradients are collected pre-walk; everything else in defs is lost — say so
-        for (const c of node.children) {
-          if (typeof c !== 'object' || !c.tag) continue;
-          if (c.tag === 'linearGradient' || c.tag === 'radialGradient') continue;
-          warnings.push(`<${c.tag}> in <defs> skipped (not supported)`);
-        }
-        continue;
-      }
+      if (tag === 'use') { expandUse(node, matrix, inheritedStyle, refs, depth, visiting); continue; }
+      if (tag === 'defs' || tag === 'symbol') continue; // collected pre-walk / rendered only via <use>
       if (tag === 'linearGradient' || tag === 'radialGradient') continue; // collected pre-walk
+      if (tag === 'clipPath' || tag === 'mask' || tag === 'pattern') continue; // collected pre-walk
       if (tag === 'script') { warnings.push('<script> dropped (executable content is never carried by the format)'); continue; }
-      if (tag === 'style') { warnings.push('<style> dropped (CSS is not carried; use presentation attributes)'); continue; }
+      if (tag === 'style') { continue; } // CSS resolved statically; unresolvable rules already warned
       if (SKIP_TAGS.has(tag)) { warnings.push(`<${tag}> skipped (not supported)`); continue; }
       if (UNSUPPORTED_WARN.has(tag)) {
         warnings.push(`<${tag}> skipped (not supported)`);
+        continue;
+      }
+      if (tag === 'text') {
+        const a = resolveAttrs(node);
+        const shape = buildTextShape(a, node, warnings);
+        if (shape) encodeElement(shape, a, matrix, inheritedStyle, refs, node.children.filter((c) => typeof c === 'object' && (c.tag === 'title' || c.tag === 'desc')));
         continue;
       }
       if (!SUPPORTED_SHAPES.has(tag)) {
         warnings.push(`<${tag}> unknown, skipped`);
         continue;
       }
-      if (node.attrs.mask || node.attrs['clip-path'] || node.attrs.filter) {
-        warnings.push(`<${tag}> mask/clip/filter ignored`);
-      }
-      if (node.attrs.style) warnings.push('style attribute ignored (v0.1: presentation attributes only)');
 
-      const own = readPresentationAttrs(node.attrs, warnings, gradIndex);
-      const style = { ...inheritedStyle };
-      for (const k of inheritableKeys) if (own[k] !== undefined) style[k] = own[k];
-
-      const shape = buildShape(tag, node.attrs, warnings);
+      const a = resolveAttrs(node);
+      const shape = buildShape(tag, a, warnings);
       if (!shape) continue;
-
       let m = matrix;
       if (node.attrs.transform) m = mul(matrix, parseTransform(node.attrs.transform));
-
-      const key = styleKey(style);
-      let sIdx = styleIndex.get(key);
-      if (sIdx === undefined) {
-        sIdx = styleEntries.length;
-        styleEntries.push(style);
-        styleIndex.set(key, sIdx);
-      }
-
-      const idx = elements.length;
-      elements.push({ shape, styleIndex: sIdx, matrix: m });
-
-      for (const ch of node.children) {
-        if (ch.tag === 'title') { elementLabels.push({ index: idx, name: ch.text || '', desc: '' }); labeled.add(idx); }
-        else if (ch.tag === 'desc') { elementLabels.push({ index: idx, name: '', desc: ch.text || '' }); labeled.add(idx); }
-        else warnings.push(`<${ch.tag}> inside <${tag}> skipped`);
-      }
+      encodeElement(shape, a, m, inheritedStyle, refs, node.children);
     }
   }
 
@@ -217,17 +299,73 @@ export function encode(svgString, opts = {}) {
     name: svg.children.find((n) => n.tag === 'title')?.text || '',
     desc: svg.children.find((n) => n.tag === 'desc')?.text || '',
   };
+
+  // ---- v0.3: structure content encoded post-walk so style interning is shared ----
+  const rootForStructs = { fill: '#000000', fillOpacity: 1, stroke: null, strokeOpacity: 1, strokeWidth: 1, lineCap: 'butt', lineJoin: 'miter', dash: null, evenodd: false };
+  function encodeStructContent(st) {
+    const els = [];
+    const walkS = (nodes, matrix, inheritedStyle, depth) => {
+      if (depth > MAX_DEPTH) return;
+      for (const node of nodes) {
+        if (typeof node === 'string') continue;
+        const tag = node.tag;
+        if (tag === 'title' || tag === 'desc') continue;
+        if (tag === 'g' || tag === 'a' || tag === 'switch') {
+          let m = matrix;
+          if (node.attrs.transform) m = mul(matrix, parseTransform(node.attrs.transform));
+          const own = readPresentationAttrs(node.attrs, warnings, gradIndex);
+          const style = { ...inheritedStyle };
+          for (const k of inheritableKeys) if (own[k] !== undefined) style[k] = own[k];
+          walkS(node.children, m, style, depth + 1);
+          continue;
+        }
+        if (!SUPPORTED_SHAPES.has(tag)) { warnings.push(`<${tag}> inside ${st.kind} skipped (v1)`); continue; }
+        if (node.attrs.use) warnings.push(`<use> inside ${st.kind} skipped (v1)`);
+        if (node.attrs['clip-path'] || node.attrs.mask || node.attrs.filter) warnings.push(`clip/mask/filter on ${st.kind} content ignored (v1)`);
+        const shape = buildShape(tag, node.attrs, warnings);
+        if (!shape) continue;
+        let m = matrix;
+        if (node.attrs.transform) m = mul(matrix, parseTransform(node.attrs.transform));
+        const own = readPresentationAttrs(node.attrs, warnings, gradIndex);
+        const style = { ...inheritedStyle };
+        for (const k of inheritableKeys) if (own[k] !== undefined) style[k] = own[k];
+        const key = styleKey(style);
+        let sIdx = styleIndex.get(key);
+        if (sIdx === undefined) {
+          sIdx = styleEntries.length;
+          styleEntries.push(style);
+          styleIndex.set(key, sIdx);
+        }
+        els.push({ shape, styleIndex: sIdx, matrix: m });
+      }
+    };
+    walkS(st.node.children, [1, 0, 0, 1, 0, 0], rootForStructs, 0);
+    return els;
+  }
+  const structContent = new Map();
+  for (let i = 0; i < structs.list.length; i++) {
+    structContent.set(i, usedStructs.has(i) ? encodeStructContent(structs.list[i]) : []);
+  }
+
   const styleChunk = styleEntries.length ? writeStyleChunk(styleEntries, scale) : null;
   const defChunk = templates.length ? writeDefChunk(templates, scale) : null;
   const gradChunk = gradients.length ? writeGradChunk(gradients) : null;
-  const geomChunk = writeGeomChunk(elements, instanceOf, templates, scale);
+  const structChunk = structs.list.length ? writeStructChunk(structs.list, structContent, scale) : null;
   const a11yChunk = writeA11yChunk(fileA11y, elementLabels);
   const metaChunk = opts.generator != null ? writeMetaChunk(opts.generator) : null;
+
+  // version 3 only when a v3 feature is used — plain icons stay byte-identical v2 files
+  const instances = computeInstances(elements, instanceOf, scale);
+  const needsV3 = elements.some((e) => e.shape.kind === 'text' || e.paintPattern != null || e.clipRef != null || e.maskRef != null)
+    || [...instances.values()].some((i) => i.rot);
+  const version = needsV3 ? VERSION3 : VERSION2;
+  const geomChunk = writeGeomChunk(elements, instanceOf, templates, scale, styleEntries, instances);
 
   let payload = new ByteWriter();
   if (styleChunk) payload.raw(styleChunk);
   if (defChunk) payload.raw(defChunk);
   if (gradChunk) payload.raw(gradChunk);
+  if (structChunk) payload.raw(structChunk);
   payload.raw(geomChunk);
   if (a11yChunk) payload.raw(a11yChunk);
   if (metaChunk) payload.raw(metaChunk);
@@ -237,6 +375,7 @@ export function encode(svgString, opts = {}) {
   if (styleChunk) flags |= FLAG.HAS_STYLE;
   if (defChunk) flags |= FLAG.HAS_DEF;
   if (gradChunk) flags |= FLAG.HAS_GRAD;
+  if (structChunk) flags |= FLAG.HAS_STRUCT;
   if (a11yChunk) flags |= FLAG.HAS_A11Y;
   if (opts.deflate) {
     const deflated = opts.deflate(raw);
@@ -247,14 +386,14 @@ export function encode(svgString, opts = {}) {
   }
 
   const head = new ByteWriter();
-  head.raw(MAGIC).u8(VERSION2).u8(flags);
+  head.raw(MAGIC).u8(version).u8(flags);
   head.varuint(Math.round(width)).varuint(Math.round(height)).varuint(scale);
 
   const bytes = new Uint8Array(head.bytes.length + raw.length);
   bytes.set(head.toUint8Array(), 0);
   bytes.set(raw, head.bytes.length);
 
-  return { bytes, warnings, stats: { elements: elements.length, styles: styleEntries.length, templates: templates.length, gradients: gradients.length } };
+  return { bytes, warnings, stats: { elements: elements.length, styles: styleEntries.length, templates: templates.length, gradients: gradients.length, structs: usedStructs.size, version } };
 }
 
 // ---- gradient collection ----
@@ -323,6 +462,157 @@ function addGradient(node, gradients, gradIndex, warnings) {
   const index = gradients.length;
   gradients.push({ type, units, spread: 0, coords, stops, matrix });
   if (node.attrs.id) gradIndex.set(node.attrs.id, index);
+}
+
+// ---- v0.3-proto: CSS static resolution (CSS never enters the format) ----
+
+function collectText(node) {
+  let out = typeof node.text === 'string' ? node.text : '';
+  for (const c of node.children || []) {
+    if (typeof c === 'string') out += c;
+    else if (typeof c === 'object' && c.tag !== 'title' && c.tag !== 'desc') out += collectText(c);
+  }
+  return out;
+}
+
+function collectCssRules(svg, warnings) {
+  const rules = [];
+  let droppedRules = 0, droppedDecls = 0, stylesSeen = 0;
+  const KNOWN = new Set(['fill', 'stroke', 'stroke-width', 'fill-opacity', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'fill-rule', 'font-family', 'font-size', 'font-weight', 'text-anchor', 'opacity']);
+  const stack = [svg];
+  while (stack.length) {
+    const node = stack.pop();
+    for (const ch of node.children || []) {
+      if (typeof ch !== 'object') continue;
+      if (ch.tag === 'style') {
+        stylesSeen++;
+        const cssText = collectText(ch).replace(/\/\*[\s\S]*?\*\//g, '');
+        if (/@[a-zA-Z-]+/.test(cssText)) droppedRules++; // at-rules (media/keyframes/font-face…)
+        for (const m of cssText.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+          const selectorText = m[1].trim();
+          for (const sel of selectorText.split(',')) {
+            const s = sel.trim();
+            if (!s) continue;
+            if (/[\s>+~:[@]/.test(s)) { droppedRules++; continue; } // combinators, pseudo, attribute, at-
+            const tag = /^([a-zA-Z][\w-]*)/.exec(s)?.[1] ?? null;
+            if (tag && !(tag in { svg: 1 }) && !SUPPORTED_SHAPES.has(tag) && !['g', 'text'].includes(tag) && tag !== '*') {
+              // selector for an element class we cannot emit — still resolvable for matching shapes
+            }
+            const classes = [...s.matchAll(/\.([\w-]+)/g)].map((x) => x[1]);
+            const id = /#([\w-]+)/.exec(s)?.[1] ?? null;
+            const decls = {};
+            for (const d of m[2].split(';')) {
+              const i = d.indexOf(':');
+              if (i < 0) continue;
+              const prop = d.slice(0, i).trim().toLowerCase();
+              let value = d.slice(i + 1).split('!')[0].trim();
+              if (!prop || !value) continue;
+              if (value.includes('var(') || value.includes('calc(') || !KNOWN.has(prop)) { droppedDecls++; continue; }
+              decls[prop] = value;
+            }
+            if (Object.keys(decls).length) {
+              rules.push({ tag: tag === '*' ? null : tag, classes, id, decls, matches(node) {
+                if (this.tag && this.tag !== node.tag) return false;
+                if (this.id && node.attrs.id !== this.id) return false;
+                if (this.classes.length) {
+                  const have = new Set(String(node.attrs.class ?? '').split(/\s+/));
+                  if (!this.classes.every((c) => have.has(c))) return false;
+                }
+                return true;
+              } });
+            }
+          }
+        }
+      } else if (ch.tag !== 'defs') {
+        stack.push(ch);
+      }
+    }
+  }
+  if (stylesSeen && droppedRules) warnings.push(`CSS: ${droppedRules} rule group(s) unsupported (pseudo/media/combinators) — dropped`);
+  if (droppedDecls) warnings.push(`CSS: ${droppedDecls} declaration(s) unsupported — dropped`);
+  return rules;
+}
+
+function parseInlineStyle(s, warnings) {
+  const out = {};
+  const KNOWN = new Set(['fill', 'stroke', 'stroke-width', 'fill-opacity', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'fill-rule', 'font-family', 'font-size', 'font-weight', 'text-anchor', 'opacity']);
+  let dropped = 0;
+  for (const d of String(s).split(';')) {
+    const i = d.indexOf(':');
+    if (i < 0) continue;
+    const prop = d.slice(0, i).trim().toLowerCase();
+    const value = d.slice(i + 1).split('!')[0].trim();
+    if (!prop || !value) continue;
+    if (!KNOWN.has(prop) || value.includes('var(') || value.includes('calc(')) { dropped++; continue; }
+    out[prop] = value;
+  }
+  if (dropped) warnings.push(`style attribute: ${dropped} unsupported declaration(s) ignored`);
+  return out;
+}
+
+function collectIdIndex(svg, index, depth) {
+  if (depth > 32) return;
+  for (const ch of svg.children || []) {
+    if (typeof ch !== 'object') continue;
+    if (ch.attrs.id && !index.has(ch.attrs.id)) index.set(ch.attrs.id, ch);
+    collectIdIndex(ch, index, depth + 1);
+  }
+}
+
+function collectStructures(svg, warnings) {
+  const list = [];
+  const indexById = new Map();
+  const stack = [[svg, 0]];
+  while (stack.length) {
+    const [node, d] = stack.pop();
+    if (d > MAX_DEPTH) continue;
+    for (const ch of node.children || []) {
+      if (typeof ch !== 'object' || !ch.tag) continue;
+      if (ch.tag === 'clipPath' || ch.tag === 'mask' || ch.tag === 'pattern') {
+        const idx = list.length;
+        if (ch.attrs.id) indexById.set(ch.attrs.id, idx);
+        if (ch.tag === 'pattern' && ch.attrs.patternTransform) warnings.push('patternTransform ignored (v1)');
+        if (ch.tag === 'clipPath' && ch.attrs.clipPathUnits === 'objectBoundingBox') warnings.push('clipPathUnits=objectBoundingBox approximated as userSpace');
+        if (ch.tag === 'mask' && (ch.attrs.maskUnits || ch.attrs.maskContentUnits)) warnings.push('mask units attributes approximated');
+        list.push({ kind: ch.tag, id: ch.attrs.id, node: ch });
+      } else if (ch.tag !== 'linearGradient' && ch.tag !== 'radialGradient') {
+        stack.push([ch, d + 1]);
+      }
+    }
+  }
+  return { list, indexById };
+}
+
+function buildTextShape(a, node, warnings) {
+  const n = (v, d) => { const x = parseFloat(v); return Number.isFinite(x) ? x : d; };
+  const positioned = [];
+  const visitT = (nd) => {
+    for (const c of nd.children || []) {
+      if (typeof c !== 'object') continue;
+      if (c.tag === 'tspan' && (c.attrs.x || c.attrs.y || c.attrs.dx || c.attrs.dy)) positioned.push(c);
+      visitT(c);
+    }
+  };
+  visitT(node);
+  if (positioned.length) warnings.push(`tspan positioning lost (${positioned.length} tspan) — text merged into parent flow`);
+  if (a['font-style'] && a['font-style'] !== 'normal') warnings.push('font-style italic/oblique not carried (v1)');
+  if (a['letter-spacing']) warnings.push('letter-spacing not carried (v1)');
+  if (a.textLength) warnings.push('textLength not carried (v1)');
+  const content = collectText(node).replace(/\s+/g, ' ').trim();
+  if (!content) return null;
+  let family = String(a['font-family'] ?? 'sans-serif').split(',')[0].replace(/["']/g, '').trim() || 'sans-serif';
+  if (family.length > 64) { family = family.slice(0, 64); warnings.push('font-family truncated to 64 characters'); }
+  const wRaw = String(a['font-weight'] ?? 'normal').trim();
+  let weight = ({ normal: 400, bold: 700, bolder: 700, lighter: 300 })[wRaw] ?? parseFloat(wRaw);
+  if (!Number.isFinite(weight)) weight = 400;
+  weight = Math.max(100, Math.min(900, Math.round(weight / 100) * 100));
+  const anchor = ({ start: 0, middle: 1, end: 2 })[String(a['text-anchor'] ?? 'start').trim()] ?? 0;
+  let size = n(a['font-size'], 16);
+  if (!(size > 0)) size = 16;
+  if (size > 65535) { size = 65535; warnings.push('font-size clamped to 65535'); }
+  const clipped = content.length > 4096;
+  if (clipped) warnings.push('text content truncated to 4096 bytes');
+  return { kind: 'text', x: n(a.x, 0), y: n(a.y, 0), size, weight: weight / 100, anchor, family, content: clipped ? content.slice(0, 4096) : content };
 }
 
 // ---- header helpers ----
@@ -450,11 +740,7 @@ function writeStyleChunk(entries, scale) {
 
 // ---- geometry ----
 
-function writeGeomChunk(elements, instanceOf, templates, scale) {
-  const fx = (v) => toFixed(v, scale);
-  const u = (n) => Math.max(0, n);
-
-  // instance descriptors (precomputed transforms)
+function computeInstances(elements, instanceOf, scale) {
   const instances = new Map();
   for (const [idx, desc] of instanceOf) {
     const inv = matInverse(desc.repMatrix);
@@ -463,8 +749,37 @@ function writeGeomChunk(elements, instanceOf, templates, scale) {
     let X = mul(elements[idx].matrix, mul(T([tX, tY]), inv));
     // X × T(repFirst) × M_rep = rendered_e ✓ (see docs/v0.2-model.md)
     const pure = Math.abs(X[0] - 1) < 1e-9 && Math.abs(X[1]) < 1e-9 && Math.abs(X[2]) < 1e-9 && Math.abs(X[3] - 1) < 1e-9;
-    instances.set(idx, pure ? { tmplId: desc.tmplId, tx: X[4], ty: X[5] } : { tmplId: desc.tmplId, matrix: X });
+    let rot = null;
+    if (!pure) {
+      // rotation+translation form? X = [[c,-s],[s,c]] with integer-degree rotation and
+      // near-integer center → rotate(deg, cx, cy) costs 3 small varints, not 6 floats
+      const c = X[0], s = X[1];
+      if (Math.abs(X[2] + s) < 1e-9 && Math.abs(X[3] - c) < 1e-9 && Math.abs(c * c + s * s - 1) < 1e-9) {
+        const deg = Math.round(Math.atan2(s, c) * 180 / Math.PI);
+        const rq = deg * Math.PI / 180;
+        const cr = Math.cos(rq), sr = Math.sin(rq);
+        if (deg !== 0 && Math.abs(cr - c) < 1e-6 && Math.abs(sr - s) < 1e-6) {
+          const t = [X[4], X[5]];
+          const d = (1 - cr) * (1 - cr) + sr * sr;
+          if (Math.abs(d) > 1e-12) {
+            const cx = ((1 - cr) * t[0] - sr * t[1]) / d;
+            const cy = (sr * t[0] + (1 - cr) * t[1]) / d;
+            const fcx = Math.round(cx * scale), fcy = Math.round(cy * scale);
+            if (Math.abs(cx - fcx / scale) < 1e-6 && Math.abs(cy - fcy / scale) < 1e-6) {
+              rot = { deg, cx: fcx, cy: fcy };
+            }
+          }
+        }
+      }
+    }
+    instances.set(idx, pure ? { tmplId: desc.tmplId, tx: X[4], ty: X[5] } : rot ? { tmplId: desc.tmplId, rot } : { tmplId: desc.tmplId, matrix: X });
   }
+  return instances;
+}
+
+function writeGeomChunk(elements, instanceOf, templates, scale, styleEntries, instances) {
+  const fx = (v) => toFixed(v, scale);
+  const u = (n) => Math.max(0, n);
 
   // element id → template id (representatives keep their place as instances too)
   const tmplOf = new Map();
@@ -484,7 +799,10 @@ function writeGeomChunk(elements, instanceOf, templates, scale) {
       const inst = instances.get(i);
       body.u8(SHAPE.INSTANCE);
       body.varuint(inst.tmplId);
-      if (inst.matrix) {
+      if (inst.rot) {
+        body.u8(2);
+        body.varint(inst.rot.deg).varint(inst.rot.cx).varint(inst.rot.cy);
+      } else if (inst.matrix) {
         body.u8(1);
         for (const v of inst.matrix) body.varint(fx(v));
       } else {
@@ -497,8 +815,20 @@ function writeGeomChunk(elements, instanceOf, templates, scale) {
     const hasTransform = !isIdentity(el.matrix);
     let eb = shapeTypeByte(el.shape.kind);
     if (hasTransform) eb |= 1 << 4;
+    if (el.clipRef != null) eb |= 1 << 6;
+    if (el.maskRef != null) eb |= 1 << 7;
     body.u8(eb);
-    body.varuint(el.styleIndex);
+    if (el.paintPattern != null) {
+      // extended paint sentinel (v3): styleIndex slot = VARUINT_MAX → paintType · paintIdx · style entry
+      body.varuint(VARUINT_MAX);
+      body.u8(0); // 0 = pattern
+      body.varuint(el.paintPattern);
+      writeStyleEntryBytes(body, styleEntries[el.styleIndex], scale);
+    } else {
+      body.varuint(el.styleIndex);
+    }
+    if (el.clipRef != null) body.varuint(el.clipRef);
+    if (el.maskRef != null) body.varuint(el.maskRef);
     if (hasTransform) for (const v of el.matrix) body.varint(fx(v));
     writeShapeData(body, el.shape, fx, u, scale);
   }
@@ -510,7 +840,43 @@ function writeGeomChunk(elements, instanceOf, templates, scale) {
 }
 
 function shapeTypeByte(kind) {
-  return ({ rect: SHAPE.RECT, circle: SHAPE.CIRCLE, ellipse: SHAPE.ELLIPSE, line: SHAPE.LINE, polyline: SHAPE.POLYLINE, polygon: SHAPE.POLYGON, path: SHAPE.PATH })[kind];
+  return ({ rect: SHAPE.RECT, circle: SHAPE.CIRCLE, ellipse: SHAPE.ELLIPSE, line: SHAPE.LINE, polyline: SHAPE.POLYLINE, polygon: SHAPE.POLYGON, path: SHAPE.PATH, text: SHAPE.TEXT })[kind];
+}
+
+// ---- v0.3: STRUCT chunk (clipPath / mask / pattern content trees) ----
+
+function writeStructChunk(list, content, scale) {
+  const body = new ByteWriter();
+  body.varuint(list.length);
+  const fx = (v) => toFixed(v, scale);
+  const u = (n) => Math.max(0, n);
+  for (let i = 0; i < list.length; i++) {
+    const st = list[i];
+    const kind = st.kind === 'clipPath' ? 0 : st.kind === 'mask' ? 1 : 2;
+    body.u8(kind);
+    if (kind === 2) {
+      const pAttrs = st.node.attrs;
+      const nu = (v, d) => { const x = parseFloat(v); return Number.isFinite(x) ? x : d; };
+      const units = pAttrs.patternUnits === 'userSpaceOnUse' ? 1 : 0;
+      body.varuint(u(fx(units ? nu(pAttrs.width, 0) : 1))).varuint(u(fx(units ? nu(pAttrs.height, 0) : 1)));
+      body.u8(units);
+    }
+    const els = content.get(i) ?? [];
+    body.varuint(els.length);
+    for (const el of els) {
+      const hasTransform = !isIdentity(el.matrix);
+      let eb = shapeTypeByte(el.shape.kind);
+      if (hasTransform) eb |= 1 << 4;
+      body.u8(eb);
+      body.varuint(el.styleIndex);
+      if (hasTransform) for (const v of el.matrix) body.varint(fx(v));
+      writeShapeData(body, el.shape, fx, u, scale);
+    }
+  }
+  const w = new ByteWriter();
+  const b = body.toUint8Array();
+  w.u8(CHUNK.STRUCT).varuint(b.length).raw(b);
+  return w.toUint8Array();
 }
 
 function writeShapeData(body, s, fx, u, scale) {
@@ -540,6 +906,10 @@ function writeShapeData(body, s, fx, u, scale) {
       }
       break;
     }
+    case 'text':
+      body.varint(fx(s.x)).varint(fx(s.y)).varuint(u(fx(s.size)));
+      body.u8(s.weight).u8(s.anchor).lenpfxUtf8(s.family).lenpfxUtf8(s.content);
+      break;
     case 'path': {
       const cmdId = { M: CMD.M, L: CMD.L, C: CMD.C, Q: CMD.Q, A: CMD.A, Z: CMD.Z };
       // group consecutive same-command segments into runs (v0.2)

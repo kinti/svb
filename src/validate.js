@@ -47,8 +47,8 @@ export function validate(bytes, opts = {}) {
   }
 
   const version = bytes[3];
-  check('V-02', 'version in {1,2}', version === 1 || version === 2, 'version=' + version);
-  if (version !== 1 && version !== 2) return bail('V-02', 'version in {1,2}', `unsupported version ${version}`);
+  check('V-02', 'version in {1,2,3}', version === 1 || version === 2 || version === 3, 'version=' + version);
+  if (version !== 1 && version !== 2 && version !== 3) return bail('V-02', 'version in {1,2,3}', `unsupported version ${version}`);
 
   const rd = new ByteReader(bytes);
   rd.pos = 4; // magic(3) + version(1)

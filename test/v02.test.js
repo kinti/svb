@@ -211,10 +211,10 @@ test('v0.2: style referencing unknown gradient rejected', () => {
 
 // ---------- versioning ----------
 
-test('v0.2: version 3 rejected', () => {
+test('v0.2: unknown future version rejected', () => {
   const head = new ByteWriter();
-  head.raw(MAGIC).u8(3).u8(0).varuint(10).varuint(10).varuint(64);
-  assert.throws(() => dec(head.toUint8Array()), /unsupported SVB version 3/);
+  head.raw(MAGIC).u8(4).u8(0).varuint(10).varuint(10).varuint(64);
+  assert.throws(() => dec(head.toUint8Array()), /unsupported SVB version 4/);
 });
 
 test('v0.2: version 1 files still decode (backward compat)', () => {

@@ -8,7 +8,7 @@
 // Accepts version 1 (v0.1 grammar) and version 2 (DEF/GRAD chunks, instances,
 // command runs). Normative hardening: SPEC §12 + INV-13/14/15.
 
-import { MAGIC, VERSION, VERSION2, FLAG, CHUNK, SHAPE, ByteReader, MAX_EXPANSION } from './svb.js';
+import { MAGIC, VERSION, VERSION2, VERSION3, FLAG, CHUNK, SHAPE, ByteReader, ByteWriter, MAX_EXPANSION, VARUINT_MAX } from './svb.js';
 import { serializePathData } from './path.js';
 
 // SPEC §12: a declared count can never exceed the bytes available to hold it.
@@ -27,7 +27,7 @@ export function decode(bytes, opts = {}) {
     if (r.u8() !== MAGIC[i]) throw new Error('not an SVB file (bad magic)');
   }
   const version = r.u8();
-  if (version !== VERSION && version !== VERSION2) throw new Error(`unsupported SVB version ${version}`);
+  if (version !== VERSION && version !== VERSION2 && version !== VERSION3) throw new Error(`unsupported SVB version ${version}`);
   const flags = r.u8();
   const width = r.varuint();
   const height = r.varuint();
@@ -45,6 +45,7 @@ export function decode(bytes, opts = {}) {
   const styleTable = [];
   const templates = [];   // v0.2: { id, elements }
   const gradients = [];   // v0.2: gradient objects
+  const structures = [];  // v0.3: { kind, w, h, units, elements }
   const elements = [];
   let a11y = null;
   let meta = {};
@@ -62,6 +63,7 @@ export function decode(bytes, opts = {}) {
       case CHUNK.META: meta.generator = body.lenpfxUtf8(); break;
       case CHUNK.DEF: readDefChunk(body, templates, scale, version); break;
       case CHUNK.GRAD: readGradChunk(body, gradients); break;
+      case CHUNK.STRUCT: readStructChunk(body, structures, scale, version); break;
       default: /* EXT: skip (forward compatible) */ break;
     }
   }
@@ -84,17 +86,34 @@ export function decode(bytes, opts = {}) {
     }
   }
 
+  // INV-18: structure/paint reference integrity (order-independent, post-pass)
+  const checkStructRef = (el) => {
+    if (el.clipRef != null && (el.clipRef >= structures.length || structures[el.clipRef].kind !== 0)) {
+      throw new Error(`element references unknown clipPath ${el.clipRef} — rejecting file`);
+    }
+    if (el.maskRef != null && (el.maskRef >= structures.length || structures[el.maskRef].kind !== 1)) {
+      throw new Error(`element references unknown mask ${el.maskRef} — rejecting file`);
+    }
+    if (el.paintPattern != null && (el.paintPattern >= structures.length || structures[el.paintPattern].kind !== 2)) {
+      throw new Error(`element references unknown pattern ${el.paintPattern} — rejecting file`);
+    }
+  };
+  for (const el of elements) checkStructRef(el);
+  for (const t of templates) for (const el of t.elements) checkStructRef(el);
+  for (const s of structures) for (const el of s.elements) checkStructRef(el);
+
   // INV-14: template-bomb budget (checked BEFORE any expansion)
   let expansion = elements.length;
   for (const el of elements) {
     if (el.shape.kind === 'instance') expansion += byId.get(el.shape.tmplId).elements.length - 1;
   }
+  for (const s of structures) expansion += s.elements.length; // structures emit their content once
   if (expansion > MAX_EXPANSION) {
     throw new Error(`template expansion would emit ${expansion} elements (cap ${MAX_EXPANSION}) — rejecting possible template bomb`);
   }
 
   return {
-    svg: buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradients),
+    svg: buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradients, structures),
     meta: { version, width, height, scale, elements: elements.length, hasA11y: !!a11y, generator: meta.generator ?? null },
   };
 }
@@ -171,12 +190,20 @@ function readElement(r, scale, version, allowInstances) {
   const type = eb & 0x0f;
   const hasTransform = !!(eb & (1 << 4));
   const inlineStyle = !!(eb & (1 << 5));
+  const hasClipRef = version >= 3 && !!(eb & (1 << 6));
+  const hasMaskRef = version >= 3 && !!(eb & (1 << 7));
   if (type === SHAPE.INSTANCE) {
     if (!allowInstances) throw new Error('instance inside template — templates are flat (norm.)');
     const tmplId = r.varuint();
     const kindByte = r.u8();
-    let tx = 0, ty = 0, matrix = null;
-    if (kindByte & 1) {
+    let tx = 0, ty = 0, matrix = null, rotate = null;
+    if (kindByte === 2) {
+      if (version < 3) throw new Error('rotation instances require version 3 — rejecting file');
+      const deg = r.varint();
+      const cx = r.varint(), cy = r.varint();
+      if (deg === 0) throw new Error('rotation instance with zero degrees — rejecting file');
+      rotate = { deg, cx: cx / scale, cy: cy / scale };
+    } else if (kindByte & 1) {
       matrix = [];
       for (let k = 0; k < 6; k++) matrix.push(r.varint() / scale);
     } else {
@@ -185,12 +212,26 @@ function readElement(r, scale, version, allowInstances) {
       tx = instPrevX / scale;
       ty = instPrevY / scale;
     }
-    return { shape: { kind: 'instance', tmplId, tx, ty, matrix }, styleIndex: -1, inline: null, matrix: null };
+    return { shape: { kind: 'instance', tmplId, tx, ty, matrix, rotate }, styleIndex: -1, inline: null, matrix: null };
   }
   let styleIndex = -1;
   let inline = null;
+  let paintPattern = null;
   if (inlineStyle) inline = readStyleEntry(r);
-  else styleIndex = r.varuint();
+  else {
+    styleIndex = r.varuint();
+    if (version >= 3 && styleIndex === VARUINT_MAX) {
+      // extended paint sentinel: paintType · paintIdx · style entry
+      const paintType = r.u8();
+      if (paintType !== 0) throw new Error(`unknown extended paint type ${paintType} — rejecting file`);
+      paintPattern = r.varuint();
+      inline = readStyleEntry(r);
+      styleIndex = -1;
+    }
+  }
+  let clipRef = null, maskRef = null;
+  if (hasClipRef) clipRef = r.varuint();
+  if (hasMaskRef) maskRef = r.varuint();
 
   let matrix = null;
   if (hasTransform) {
@@ -198,7 +239,7 @@ function readElement(r, scale, version, allowInstances) {
     for (let k = 0; k < 6; k++) matrix.push(r.varint() / scale);
   }
   const shape = readShape(r, type, scale, version);
-  return { shape, styleIndex, inline, matrix };
+  return { shape, styleIndex, inline, matrix, clipRef, maskRef, paintPattern };
 }
 
 function readShape(r, type, scale, version) {
@@ -285,6 +326,19 @@ function readShape(r, type, scale, version) {
       }
       return { kind: 'path', segs };
     }
+    case SHAPE.TEXT: {
+      const x = sv(), y = sv();
+      const size = uv();
+      const weight = r.u8();
+      if (weight < 1 || weight > 9) throw new Error('text weight out of range — rejecting file (norm.)');
+      const anchor = r.u8();
+      if (anchor > 2) throw new Error('text anchor out of range — rejecting file (norm.)');
+      const family = r.lenpfxUtf8();
+      if (family.length > 64) throw new Error('font-family exceeds 64 bytes — rejecting file (norm.)');
+      const content = r.lenpfxUtf8();
+      if (content.length > 4096) throw new Error('text content exceeds 4096 bytes — rejecting file (norm.)');
+      return { kind: 'text', x, y, size, weight, anchor, family, content };
+    }
     default:
       throw new Error(`unknown shape type ${type}`);
   }
@@ -358,14 +412,50 @@ function readA11yChunk(r) {
   return { name, desc, labels };
 }
 
+// ---- v0.3: STRUCT (clipPath / mask / pattern content trees) ----
+
+function readStructChunk(r, structures, scale, version) {
+  const count = r.varuint();
+  ensureAvailable(r, count, 'STRUCT count');
+  for (let i = 0; i < count; i++) {
+    const kind = r.u8(); // 0 clipPath · 1 mask · 2 pattern
+    if (kind > 2) throw new Error(`unknown structure kind ${kind} — rejecting file`);
+    let w = 0, h = 0, units = 0;
+    if (kind === 2) {
+      w = r.varuint() / scale;
+      h = r.varuint() / scale;
+      units = r.u8();
+      if (units > 1) throw new Error('pattern units out of range — rejecting file');
+    }
+    const n = r.varuint();
+    ensureAvailable(r, n, 'structure element count');
+    const elements = [];
+    for (let e = 0; e < n; e++) {
+      elements.push(readElement(r, scale, version, false)); // flat — INV-13 extends
+    }
+    structures.push({ kind, w, h, units, elements });
+  }
+}
+
 // ---- SVG emission ----
 
-function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradients) {
+function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradients, structures) {
   const labelMap = new Map();
   if (a11y) for (const l of a11y.labels) labelMap.set(l.index, l);
 
   const usedGrads = new Set();
   const body = [];
+
+  const elementAttrs = (el, st) => {
+    const attrs = styleAttrs(st, scale, usedGrads);
+    if (el.paintPattern != null) {
+      const i = attrs.findIndex((x) => x.startsWith('fill='));
+      attrs[i] = `fill="url(#svbp${el.paintPattern})"`;
+    }
+    if (el.clipRef != null) attrs.push(`clip-path="url(#svbc${el.clipRef})"`);
+    if (el.maskRef != null) attrs.push(`mask="url(#svbm${el.maskRef})"`);
+    return attrs;
+  };
 
   elements.forEach((el, idx) => {
     const elLabel = labelMap.get(idx);
@@ -379,12 +469,26 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
 
     if (el.shape.kind === 'instance') {
       const tmpl = byId.get(el.shape.tmplId);
+      const rot = el.shape.rotate;
+      const R = rot ? rotMatrix(rot.deg) : null;
       const X = el.shape.matrix ?? [1, 0, 0, 1, el.shape.tx, el.shape.ty];
       for (const te of tmpl.elements) {
         const st = te.inline ?? styleTable[te.styleIndex] ?? {};
-        const attrs = styleAttrs(st, scale, usedGrads);
+        const attrs = elementAttrs(te, st);
         let inner = '';
-        if (el.shape.matrix) {
+        if (rot) {
+          // rotation instance: exact SVG rotate(deg cx cy) semantics
+          const teM = te.matrix ?? [1, 0, 0, 1, 0, 0];
+          const identity = teM[0] === 1 && teM[1] === 0 && teM[2] === 0 && teM[3] === 1 && teM[4] === 0 && teM[5] === 0;
+          if (identity) {
+            attrs.push(`transform="rotate(${rot.deg} ${num(rot.cx)} ${num(rot.cy)})"`);
+            inner = shapeSvg(te.shape, attrs);
+          } else {
+            const combined = matMul(R, teM);
+            attrs.push(`transform="matrix(${combined.map(num).join(' ')}) rotate(${rot.deg} ${num(rot.cx)} ${num(rot.cy)})"`);
+            inner = shapeSvg(te.shape, attrs);
+          }
+        } else if (el.shape.matrix) {
           // full-matrix instance: emit the transform attribute
           const combined = matMul(X, te.matrix ?? [1, 0, 0, 1, 0, 0]);
           const a2 = attrs.concat([`transform="matrix(${combined.map(num).join(' ')})"`]);
@@ -399,19 +503,38 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
     }
 
     const style = el.inline ?? styleTable[el.styleIndex] ?? {};
-    const attrs = styleAttrs(style, scale, usedGrads);
+    const attrs = elementAttrs(el, style);
     if (el.matrix) attrs.push(`transform="matrix(${el.matrix.map(num).join(' ')})"`);
-    const open = shapeSvg(el.shape, attrs); // ends with '/>'
+    const open = shapeSvg(el.shape, attrs); // ends with '/>' except text
     const label = labelMap.get(idx);
     const inner = [];
     if (label?.name) inner.push(`<title>${esc(label.name)}</title>`);
     if (label?.desc) inner.push(`<desc>${esc(label.desc)}</desc>`);
-    body.push(inner.length ? open.slice(0, -2) + '>' + inner.join('') + `</${el.shape.kind}>` : open);
+    if (el.shape.kind === 'text') {
+      body.push(inner.length ? `<g>${open}${inner.join('')}</g>` : open);
+    } else {
+      body.push(inner.length ? open.slice(0, -2) + '>' + inner.join('') + `</${el.shape.kind}>` : open);
+    }
+  });
+
+  const structDefs = [];
+  structures.forEach((s, i) => {
+    const parts = s.elements.map((te) => {
+      const st = te.inline ?? styleTable[te.styleIndex] ?? {};
+      const attrs = styleAttrs(st, scale, usedGrads);
+      if (te.matrix && !(te.matrix[0] === 1 && te.matrix[1] === 0 && te.matrix[2] === 0 && te.matrix[3] === 1 && te.matrix[4] === 0 && te.matrix[5] === 0)) {
+        attrs.push(`transform="matrix(${te.matrix.map(num).join(' ')})"`);
+      }
+      return shapeSvg(te.shape, attrs);
+    }).join('');
+    if (s.kind === 0) structDefs.push(`<clipPath id="svbc${i}">${parts}</clipPath>`);
+    else if (s.kind === 1) structDefs.push(`<mask id="svbm${i}">${parts}</mask>`);
+    else structDefs.push(`<pattern id="svbp${i}" patternUnits="${s.units === 1 ? 'userSpaceOnUse' : 'objectBoundingBox'}" width="${num(s.w)}" height="${num(s.h)}">${parts}</pattern>`);
   });
 
   let defs = '';
-  if (usedGrads.size) {
-    const parts = [];
+  if (usedGrads.size || structDefs.length) {
+    const parts = structDefs;
     for (const idx of [...usedGrads].sort((a, b) => a - b)) {
       const g = gradients[idx];
       if (!g) continue;
@@ -442,6 +565,12 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
   return out.join('');
 }
 
+function rotMatrix(deg) {
+  const r = deg * Math.PI / 180;
+  const c = Math.cos(r), s = Math.sin(r);
+  return [c, s, -s, c, 0, 0];
+}
+
 function matMul(a, b) {
   return [
     a[0] * b[0] + a[2] * b[1],
@@ -462,6 +591,7 @@ function translateShape(s, tx, ty) {
     case 'line': return { ...s, x1: s.x1 + tx, y1: s.y1 + ty, x2: s.x2 + tx, y2: s.y2 + ty };
     case 'polyline': case 'polygon': return { ...s, pts: s.pts.map(([x, y]) => [x + tx, y + ty]) };
     case 'path': return { ...s, segs: s.segs.map((seg) => ({ ...seg, pts: seg.pts.map(([x, y]) => [x + tx, y + ty]) })) };
+    case 'text': return { ...s, x: s.x + tx, y: s.y + ty };
     default: return s;
   }
 }
@@ -478,6 +608,10 @@ function shapeSvg(s, attrs, transform) {
     case 'polyline': return `<polyline${at} points="${s.pts.map((p) => `${num(p[0])},${num(p[1])}`).join(' ')}"/>`;
     case 'polygon': return `<polygon${at} points="${s.pts.map((p) => `${num(p[0])},${num(p[1])}`).join(' ')}"/>`;
     case 'path': return `<path${at} d="${esc(serializePathData(s.segs))}"/>`;
+    case 'text': {
+      const anchor = ({ 0: 'start', 1: 'middle', 2: 'end' })[s.anchor] ?? 'start';
+      return `<text${at} x="${num(s.x)}" y="${num(s.y)}" font-size="${num(s.size)}" font-family="${esc(s.family)}"${s.weight !== 4 ? ` font-weight="${s.weight * 100}"` : ''}${s.anchor !== 0 ? ` text-anchor="${anchor}"` : ''}>${esc(s.content)}</text>`;
+    }
     default: throw new Error(`unknown shape kind ${s.kind}`);
   }
 }
