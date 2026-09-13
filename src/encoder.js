@@ -550,19 +550,51 @@ function parseAnimEntry(node, warnings, scale) {
   const isTransform = node.tag === 'animateTransform';
   const durMs = (s) => { const m = String(s ?? '').trim().match(/^([\d.]+)(ms|s)$/); return m ? Math.round(parseFloat(m[1]) * (m[2] === 's' ? 1000 : 1)) : 0; };
   const dur = durMs(at.dur);
+  if (at.dur != null && dur === 0 && String(at.dur).trim() !== '0s' && String(at.dur).trim() !== '0ms' && String(at.dur).trim() !== '0') {
+    warnings.push(`dur "${at.dur}" not parseable/zero — carried as 0s (instant)`);
+  }
   let begin = durMs(at.begin);
-  if (String(at.begin ?? '').includes(';')) { warnings.push('begin lists not carried — first begin used'); begin = durMs(at.begin.split(';')[0]); }
+  const beginRaw = String(at.begin ?? '').trim();
+  const beginFirst = beginRaw.split(';')[0];
+  if (beginFirst.startsWith('-')) {
+    warnings.push(`negative begin "${at.begin}" clamped to 0 (v1)`);
+    begin = 0;
+  } else if (beginRaw && !/^[\d.]+(ms|s)?$/.test(beginFirst)) {
+    warnings.push(`begin "${at.begin}" is interactive/non-temporal — animation becomes auto-start (v1)`);
+    begin = 0;
+  }
+  if (beginRaw.includes(';')) { warnings.push('begin lists not carried — first begin used'); if (/^[\d.]+(ms|s)?$/.test(beginFirst)) begin = durMs(beginFirst); }
   if (at.calcMode && at.calcMode !== 'linear') warnings.push(`calcMode "${at.calcMode}" not carried — linear assumed`);
   if (at.additive === 'sum' || at.accumulate === 'sum') warnings.push('additive/accumulate not carried — replace assumed');
   let repeat = 0;
   if (at.repeatCount === 'indefinite') repeat = 1;
-  else if (at.repeatCount && parseFloat(at.repeatCount) > 0) repeat = Math.min(254, Math.round(parseFloat(at.repeatCount))) + 1;
+  else if (at.repeatCount && parseFloat(at.repeatCount) > 0) {
+    const want = Math.round(parseFloat(at.repeatCount));
+    repeat = Math.min(254, want) + 1;
+    if (want > 254) warnings.push(`repeatCount ${want} capped at 254 (v1)`);
+  }
   const freeze = at.fill === 'freeze' ? 1 : 0;
   const keyTimes = String(at.keyTimes ?? '').split(';').map(parseFloat).filter((x) => !Number.isNaN(x));
   const hasKT = keyTimes.length > 0;
   const listRaw = String(at.values ?? [at.from, at.to].filter((v) => v != null).join(';')).split(';').map((s) => s.trim()).filter(Boolean);
   if (listRaw.length < 2) { warnings.push('animation with fewer than 2 values skipped'); return null; }
   if (listRaw.length > 1024) { warnings.push('animation with more than 1024 values skipped'); return null; }
+  // SMIL: browsers IGNORE an animation whose keyTimes count differs from values
+  // count, or whose first/last keyTime is not 0/1 — carrying it would silently
+  // kill the animation in the decoded file. Reject loudly instead.
+  if (hasKT) {
+    if (keyTimes.length !== listRaw.length) {
+      warnings.push(`animation keyTimes count (${keyTimes.length}) ≠ values count (${listRaw.length}) — skipped (browsers would ignore it)`);
+      return null;
+    }
+    if (Math.abs(keyTimes[0]) > 1e-9 || Math.abs(keyTimes[keyTimes.length - 1] - 1) > 1e-9) {
+      warnings.push('animation keyTimes must start at 0 and end at 1 — skipped');
+      return null;
+    }
+    for (let i = 1; i < keyTimes.length; i++) {
+      if (keyTimes[i] < keyTimes[i - 1]) { warnings.push('animation keyTimes not monotonic — skipped'); return null; }
+    }
+  }
 
   const hex2u24 = (s) => { const c = parseColor(s); return c ? (c[0] << 16) | (c[1] << 8) | c[2] : null; };
   const entry = { dur, begin, repeat, freeze, hasKT, keyTimes, values: [], kind: 'scalar', attr: 0, target: 0 };
@@ -846,7 +878,18 @@ function buildTextShape(a, node, warnings) {
   if (a.textLength) warnings.push('textLength not carried (v1)');
   const content = collectText(node).replace(/\s+/g, ' ').trim();
   if (!content) return null;
-  let family = String(a['font-family'] ?? 'sans-serif').split(',')[0].replace(/["']/g, '').trim() || 'sans-serif';
+  // keep the first family of the list, preserving quoted multi-word names;
+  // double quotes survive via &quot; when emitted (esc()), never truncate silently
+  const famRaw = String(a['font-family'] ?? 'sans-serif').trim() || 'sans-serif';
+  let family = famRaw;
+  const q = family[0] === '"' || family[0] === "'" ? family[0] : null;
+  if (q) {
+    const end = family.indexOf(q, 1);
+    family = end > 0 ? family.slice(1, end) : family.slice(1);
+  } else {
+    family = family.split(',')[0].trim();
+  }
+  if (!family) family = 'sans-serif';
   if (family.length > 64) { family = family.slice(0, 64); warnings.push('font-family truncated to 64 characters'); }
   const wRaw = String(a['font-weight'] ?? 'normal').trim();
   let weight = ({ normal: 400, bold: 700, bolder: 700, lighter: 300 })[wRaw] ?? parseFloat(wRaw);
@@ -901,7 +944,7 @@ function readPresentationAttrs(attrs, warnings, gradIndex) {
     else if (attrs.fill.startsWith('url(')) {
       const g = gradRef(attrs.fill);
       if (g) out.fill = g; else out.fill = null;
-    } else out.fill = hexOr(attrs.fill);
+    } else out.fill = hexOr(attrs.fill, warnings, 'fill');
   }
   if (attrs['fill-opacity'] !== undefined) out.fillOpacity = clamp01(parseFloat(attrs['fill-opacity']));
   if (attrs['fill-rule'] !== undefined) out.evenodd = attrs['fill-rule'].trim() === 'evenodd';
@@ -910,7 +953,7 @@ function readPresentationAttrs(attrs, warnings, gradIndex) {
     else if (attrs.stroke.startsWith('url(')) {
       const g = gradRef(attrs.stroke);
       if (g) out.stroke = g; else out.stroke = null;
-    } else out.stroke = hexOr(attrs.stroke);
+    } else out.stroke = hexOr(attrs.stroke, warnings, 'stroke');
   }
   if (attrs['stroke-opacity'] !== undefined) out.strokeOpacity = clamp01(parseFloat(attrs['stroke-opacity']));
   if (attrs['stroke-width'] !== undefined) out.strokeWidth = Math.max(0, parseFloat(attrs['stroke-width']) || 0);
@@ -923,9 +966,13 @@ function readPresentationAttrs(attrs, warnings, gradIndex) {
   return out;
 }
 
-function hexOr(color) {
+function hexOr(color, warnings, what = 'fill') {
   const c = parseColor(color);
-  return c ? toHex(c) : '#000000';
+  if (!c) {
+    warnings.push(`color "${color}" not resolvable statically (currentColor/context-*) — rendered as inherited black`);
+    return '#000000';
+  }
+  return toHex(c);
 }
 
 const clamp01 = (v) => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 1));
