@@ -116,11 +116,12 @@ export function encode(svgString, opts = {}) {
   const labeled = new Set();
   const inheritableKeys = ['fill', 'fillOpacity', 'stroke', 'strokeOpacity', 'strokeWidth', 'lineCap', 'lineJoin', 'dash', 'evenodd'];
 
-  const rootStyle = { fill: '#000000', fillOpacity: 1, stroke: null, strokeOpacity: 1, strokeWidth: 1, lineCap: 'butt', lineJoin: 'miter', dash: null, evenodd: false };
+  const rootStyle = { fill: '#000000', fillOpacity: 1, stroke: null, strokeOpacity: 1, strokeWidth: 1, lineCap: 'butt', lineJoin: 'miter', dash: null, evenodd: false, explicitFill: false };
   const rootCascade = cascade(svg, [], {});
   for (const [k, v] of Object.entries(readPresentationAttrs(rootCascade.attrs, warnings, gradIndex))) {
     if (v !== undefined) rootStyle[k] = v;
   }
+  if (rootCascade.attrs.fill !== undefined && rootCascade.attrs.fill !== 'none') rootStyle.explicitFill = true;
 
   // ---- v0.3 ANIM: SMIL as typed data ----
   const animations = [];
@@ -155,9 +156,19 @@ export function encode(svgString, opts = {}) {
         a2.fill = undefined; // paint comes from the sentinel, not the style entry
       }
     }
-    const own = readPresentationAttrs(a2, warnings, gradIndex);
+    const ctxColor = inheritedStyle.explicitFill && typeof inheritedStyle.fill === 'string' && inheritedStyle.fill.startsWith('#') ? inheritedStyle.fill : null;
+    const own = readPresentationAttrs(a2, warnings, gradIndex, ctxColor);
     const style = { ...inheritedStyle };
     for (const k of inheritableKeys) if (own[k] !== undefined) style[k] = own[k];
+    // currentColor rides the extended-paint sentinel (paintType 1) so the host
+    // page keeps controlling the tint; the static entry keeps the stroke chrome
+    // (width/caps/join/dash) via a style flag so it is not lost with the paint
+    let ccMask = 0;
+    if (style.fill === 'CURRENT_COLOR') { ccMask |= 1; style.fill = undefined; }
+    if (style.stroke === 'CURRENT_COLOR') {
+      ccMask |= 2; style.stroke = undefined;
+      if (style.strokeWidth !== undefined || style.lineCap || style.lineJoin || style.dash) style.strokeChrome = true;
+    }
     const key = styleKey(style);
     let sIdx = styleIndex.get(key);
     if (sIdx === undefined) {
@@ -168,7 +179,7 @@ export function encode(svgString, opts = {}) {
     const clipRef = refs.clip ?? structRef(a, 'clip-path', 'clipPath', 'clip-path');
     const maskRef = refs.mask ?? structRef(a, 'mask', 'mask', 'mask');
     const idx = elements.length;
-    elements.push({ shape, styleIndex: sIdx, matrix: m, clipRef, maskRef, paintPattern });
+    elements.push({ shape, styleIndex: sIdx, matrix: m, clipRef, maskRef, paintPattern, ccMask });
     for (const ch of labelChildren) {
       if (ch.tag === 'title') { elementLabels.push({ index: idx, name: ch.text || '', desc: '' }); labeled.add(idx); }
       else if (ch.tag === 'desc') { elementLabels.push({ index: idx, name: '', desc: ch.text || '' }); labeled.add(idx); }
@@ -233,7 +244,8 @@ export function encode(svgString, opts = {}) {
         };
         if (a.filter) warnings.push(`<${tag}> filter ignored (not carried)`);
         if (a.opacity != null && a.opacity !== '1') warnings.push('group opacity not carried (v1)');
-        const own = readPresentationAttrs(a, warnings, gradIndex);
+        const ctxColor = typeof inheritedStyle.fill === 'string' && inheritedStyle.fill.startsWith('#') ? inheritedStyle.fill : null;
+        const own = readPresentationAttrs(a, warnings, gradIndex, ctxColor);
         const style = { ...inheritedStyle };
         for (const k of inheritableKeys) if (own[k] !== undefined) style[k] = own[k];
         let m = matrix;
@@ -427,7 +439,7 @@ export function encode(svgString, opts = {}) {
 
   // version 3 only when a v3 feature is used — plain icons stay byte-identical v2 files
   const instances = computeInstances(elements, instanceOf, scale);
-  const needsV3 = elements.some((e) => e.shape.kind === 'text' || e.paintPattern != null || e.clipRef != null || e.maskRef != null)
+  const needsV3 = elements.some((e) => e.shape.kind === 'text' || e.paintPattern != null || e.clipRef != null || e.maskRef != null || e.ccMask)
     || [...instances.values()].some((i) => i.rot)
     || animations.length > 0;
   const version = needsV3 ? VERSION3 : VERSION2;
@@ -931,7 +943,7 @@ function parseSize(attrs) {
 
 // ---- styles ----
 
-function readPresentationAttrs(attrs, warnings, gradIndex) {
+function readPresentationAttrs(attrs, warnings, gradIndex, inheritedColor = null) {
   const out = {};
   const gradRef = (v) => {
     const id = /url\(#([^)]+)\)/.exec(v)?.[1];
@@ -939,12 +951,29 @@ function readPresentationAttrs(attrs, warnings, gradIndex) {
     if (idx == null) { warnings.push('gradient reference not found — replaced by none'); return null; }
     return { grad: idx };
   };
+  const colorOr = (v, what) => {
+    const s = String(v).trim();
+    if (s === 'currentColor') {
+      // deferred paint: the host page sets the CSS 'color' property at render
+      // time (Feather/Bootstrap icon pattern). Carried via the extended-paint
+      // sentinel — zero loss, page tint works exactly as with the original SVG.
+      return 'CURRENT_COLOR';
+    }
+    if (s === 'context-fill' || s === 'context-stroke') {
+      if (inheritedColor) return inheritedColor;
+      warnings.push(`color "${s}" not resolvable statically — rendered as inherited black`);
+      return '#000000';
+    }
+    const c = parseColor(s);
+    if (!c) { warnings.push(`color "${v}" not parseable — rendered as inherited black`); return '#000000'; }
+    return toHex(c);
+  };
   if (attrs.fill !== undefined) {
     if (attrs.fill.trim() === 'none') out.fill = null;
     else if (attrs.fill.startsWith('url(')) {
       const g = gradRef(attrs.fill);
       if (g) out.fill = g; else out.fill = null;
-    } else out.fill = hexOr(attrs.fill, warnings, 'fill');
+    } else out.fill = colorOr(attrs.fill, 'fill');
   }
   if (attrs['fill-opacity'] !== undefined) out.fillOpacity = clamp01(parseFloat(attrs['fill-opacity']));
   if (attrs['fill-rule'] !== undefined) out.evenodd = attrs['fill-rule'].trim() === 'evenodd';
@@ -953,7 +982,7 @@ function readPresentationAttrs(attrs, warnings, gradIndex) {
     else if (attrs.stroke.startsWith('url(')) {
       const g = gradRef(attrs.stroke);
       if (g) out.stroke = g; else out.stroke = null;
-    } else out.stroke = hexOr(attrs.stroke, warnings, 'stroke');
+    } else out.stroke = colorOr(attrs.stroke, 'stroke');
   }
   if (attrs['stroke-opacity'] !== undefined) out.strokeOpacity = clamp01(parseFloat(attrs['stroke-opacity']));
   if (attrs['stroke-width'] !== undefined) out.strokeWidth = Math.max(0, parseFloat(attrs['stroke-width']) || 0);
@@ -966,20 +995,11 @@ function readPresentationAttrs(attrs, warnings, gradIndex) {
   return out;
 }
 
-function hexOr(color, warnings, what = 'fill') {
-  const c = parseColor(color);
-  if (!c) {
-    warnings.push(`color "${color}" not resolvable statically (currentColor/context-*) — rendered as inherited black`);
-    return '#000000';
-  }
-  return toHex(c);
-}
-
 const clamp01 = (v) => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 1));
 
 function styleKey(style) {
   return JSON.stringify([
-    style.fill, Math.round((style.fillOpacity ?? 1) * 255), style.stroke, Math.round((style.strokeOpacity ?? 1) * 255),
+    style.fill, style.explicitFill === true, Math.round((style.fillOpacity ?? 1) * 255), style.stroke, style.strokeChrome === true, Math.round((style.strokeOpacity ?? 1) * 255),
     style.strokeWidth ?? 1, style.lineCap ?? 'butt', style.lineJoin ?? 'miter', style.dash ?? null, !!style.evenodd,
   ]);
 }
@@ -993,11 +1013,11 @@ function writeStyleEntryBytes(w, style, scale) {
     ? { grad: style.stroke.grad } : (style.stroke ? parseColor(style.stroke) : null);
   const fillA = Math.round((style.fillOpacity ?? 1) * 255);
   const strokeA = Math.round((style.strokeOpacity ?? 1) * 255);
-  const hasWidth = style.stroke != null && style.strokeWidth !== undefined;
+  const hasWidth = (style.stroke != null || style.strokeChrome) && style.strokeWidth !== undefined;
   const caps = ({ butt: 0, round: 1, square: 2 })[style.lineCap] ?? 0;
   const joins = ({ miter: 0, round: 1, bevel: 2 })[style.lineJoin] ?? 0;
-  const hasCaps = stroke != null && (caps !== 0 || joins !== 0);
-  const dash = style.stroke != null && Array.isArray(style.dash) && style.dash.length ? style.dash : null;
+  const hasCaps = (stroke != null || style.strokeChrome) && (caps !== 0 || joins !== 0);
+  const dash = (style.stroke != null || style.strokeChrome) && Array.isArray(style.dash) && style.dash.length ? style.dash : null;
 
   let sb = 0;
   sb |= fill ? (fillIsGrad ? 3 : fillA < 255 ? 2 : 1) : 0;
@@ -1116,6 +1136,12 @@ function writeGeomChunk(elements, instanceOf, templates, scale, styleEntries, in
       body.varuint(VARUINT_MAX);
       body.u8(0); // 0 = pattern
       body.varuint(el.paintPattern);
+      writeStyleEntryBytes(body, styleEntries[el.styleIndex], scale);
+    } else if (el.ccMask) {
+      // deferred paint (v3): paintType 1 · mask (bit0 fill · bit1 stroke) · style entry
+      body.varuint(VARUINT_MAX);
+      body.u8(1);
+      body.u8(el.ccMask);
       writeStyleEntryBytes(body, styleEntries[el.styleIndex], scale);
     } else {
       body.varuint(el.styleIndex);

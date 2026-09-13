@@ -230,14 +230,21 @@ function readElement(r, scale, version, allowInstances) {
   let styleIndex = -1;
   let inline = null;
   let paintPattern = null;
+  let ccMask = 0;
   if (inlineStyle) inline = readStyleEntry(r);
   else {
     styleIndex = r.varuint();
     if (version >= 3 && styleIndex === VARUINT_MAX) {
-      // extended paint sentinel: paintType · paintIdx · style entry
+      // extended paint sentinel: paintType · payload · style entry
       const paintType = r.u8();
-      if (paintType !== 0) throw new Error(`unknown extended paint type ${paintType} — rejecting file`);
-      paintPattern = r.varuint();
+      if (paintType === 0) {
+        paintPattern = r.varuint();
+      } else if (paintType === 1) {
+        ccMask = r.u8();
+        if (ccMask === 0 || ccMask > 3) throw new Error('currentColor mask out of range — rejecting file');
+      } else {
+        throw new Error(`unknown extended paint type ${paintType} — rejecting file`);
+      }
       inline = readStyleEntry(r);
       styleIndex = -1;
     }
@@ -252,7 +259,7 @@ function readElement(r, scale, version, allowInstances) {
     for (let k = 0; k < 6; k++) matrix.push(r.varint() / scale);
   }
   const shape = readShape(r, type, scale, version);
-  return { shape, styleIndex, inline, matrix, clipRef, maskRef, paintPattern };
+  return { shape, styleIndex, inline, matrix, clipRef, maskRef, paintPattern, ccMask };
 }
 
 function readShape(r, type, scale, version) {
@@ -573,6 +580,16 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
       const i = attrs.findIndex((x) => x.startsWith('fill='));
       attrs[i] = `fill="url(#svbp${el.paintPattern})"`;
     }
+    if (el.ccMask & 1) {
+      const i = attrs.findIndex((x) => x.startsWith('fill='));
+      if (i >= 0) attrs[i] = 'fill="currentColor"';
+    }
+    if (el.ccMask & 2) {
+      const i = attrs.findIndex((x) => x.startsWith('stroke='));
+      if (i >= 0) attrs[i] = 'stroke="currentColor"';
+      // currentColor stroke also re-enables the width/caps the static entry skipped
+      else attrs.push('stroke="currentColor"');
+    }
     if (el.clipRef != null) attrs.push(`clip-path="url(#svbc${el.clipRef})"`);
     if (el.maskRef != null) attrs.push(`mask="url(#svbm${el.maskRef})"`);
     return attrs;
@@ -770,12 +787,20 @@ function styleAttrs(style, scale, usedGrads) {
   }
   if (style.fillOpacity !== undefined && style.fillOpacity < 1) attrs.push(`fill-opacity="${num(style.fillOpacity)}"`);
   const stroke = style.stroke;
+  const hasStrokePaint = (stroke && typeof stroke === 'object' && stroke.grad !== undefined) || Array.isArray(stroke);
   if (stroke && typeof stroke === 'object' && stroke.grad !== undefined) {
     usedGrads.add(stroke.grad);
     attrs.push(`stroke="url(#svbg${stroke.grad})"`);
   } else if (Array.isArray(stroke)) {
     attrs.push(`stroke="${hex(stroke)}"`);
     if (style.strokeOpacity !== undefined && style.strokeOpacity < 1) attrs.push(`stroke-opacity="${num(style.strokeOpacity)}"`);
+  }
+  // stroke CHROME (width/caps/join/dash) applies to ANY stroke paint — the wire
+  // carries these fields whenever the style byte flags them, which for a
+  // deferred currentColor stroke happens with strokeType 0 (elementAttrs
+  // substitutes the paint afterwards)
+  if (hasStrokePaint || style.strokeWidth !== undefined || style.lineCap || style.lineJoin || style.dash?.length) {
+    if (hasStrokePaint && style.strokeOpacity !== undefined && style.strokeOpacity < 1) attrs.push(`stroke-opacity="${num(style.strokeOpacity)}"`);
     if (style.strokeWidth !== undefined) attrs.push(`stroke-width="${num(style.strokeWidth / scale)}"`);
     if (style.lineCap && style.lineCap !== 'butt') attrs.push(`stroke-linecap="${style.lineCap}"`);
     if (style.lineJoin && style.lineJoin !== 'miter') attrs.push(`stroke-linejoin="${style.lineJoin}"`);

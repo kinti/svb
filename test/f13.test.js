@@ -12,9 +12,17 @@ const enc = (svg) => encode(svg, { deflate: DEFLATE });
 const rt = (svg) => decode(enc(svg).bytes, { inflate: INFLATE }).svg;
 const W = (body, anim) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="5" height="5">${anim ?? ''}</rect>${body}</svg>`;
 
-test('F-13a: currentColor warns instead of silent black', () => {
-  const r = enc(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="5" height="5" fill="currentColor"/></svg>`);
-  assert.ok(r.warnings.some((w) => w.includes('currentColor')), r.warnings.join('|'));
+test('F-13a: currentColor is CARRIED (deferred paint) — host page keeps the tint', () => {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="5" height="5" fill="currentColor" stroke="currentColor" stroke-width="2"/></svg>`;
+  const r = enc(svg);
+  assert.deepEqual(r.warnings, [], 'currentColor is delegation, not loss');
+  const out = rt(svg);
+  assert.ok(out.includes('fill="currentColor"'), 'fill preserved as deferred paint');
+  assert.ok(out.includes('stroke="currentColor"'), 'stroke preserved');
+  assert.ok(out.includes('stroke-width="2"'), 'stroke chrome survives the deferred paint');
+  // context-* (marker-only, non-SVG-paint) still warns
+  const r2 = enc(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="5" height="5" fill="context-fill"/></svg>`);
+  assert.ok(r2.warnings.some((w) => w.includes('context-fill')), r2.warnings.join('|'));
 });
 
 test('F-13d: keyTimes count mismatch is skipped loudly (browsers would ignore the animation)', () => {
