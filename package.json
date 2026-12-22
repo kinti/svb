@@ -1,6 +1,6 @@
 {
   "name": "svb-format",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "SVB \u2014 Scalable Vector Binary: binary vector image format for the web (v0.1)",
   "type": "module",
   "license": "MIT",

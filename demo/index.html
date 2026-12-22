@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="../favicon.svg">
-<title>SVB v0.2 — Service Worker demo</title>
+<title>SVB v0.3 — Service Worker demo</title>
 <style>
   :root { color-scheme: light dark; }
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
@@ -38,7 +38,7 @@
   <a href="https://jquin.net/svb/">Article</a>
   <a href="https://github.com/kinti/svb">GitHub</a>
 </header>
-<div class="wrap"><h1><img src="../brand/logo.svg" alt="" width="30" height="30" style="vertical-align:-5px"> SVB — Scalable Vector Binary <small>v0.2</small></h1>
+<div class="wrap"><h1><img src="../brand/logo.svg" alt="" width="30" height="30" style="vertical-align:-5px"> SVB — Scalable Vector Binary <small>v0.3</small></h1>
 <p>The <code>&lt;img src="*.svb"&gt;</code> below are served by a <strong>Service Worker</strong>: it intercepts the request,
 decodes the binary and responds with regular SVG. No plugin, no special browser — this is the format's entry path.</p>
 
@@ -48,6 +48,7 @@ decodes the binary and responds with regular SVG. No plugin, no special browser 
   <figure><div class="checker"><img class="sv" data-svb="1" id="img-icon-pin" src="samples/icon-pin.svb" alt="icono map-pin en SVB"></div><figcaption>icon-pin.svb <span id="st-icon-pin"></span> · <a href="samples/icon-pin.svb?raw=1" download="icon-pin.svb">⬇ binary</a></figcaption></figure>
   <figure><div class="checker"><img class="sv" data-svb="1" id="img-illustration" src="samples/illustration.svb" alt="ilustración en SVB"></div><figcaption>illustration.svb <span id="st-illustration"></span> · <a href="samples/illustration.svb?raw=1" download="illustration.svb">⬇ binary</a></figcaption></figure>
   <figure><div class="checker"><img class="sv" data-svb="1" id="img-logo-star" src="samples/logo-star.svb" alt="logotipo estrella en SVB"></div><figcaption>logo-star.svb <span id="st-logo-star"></span> · <a href="samples/logo-star.svb?raw=1" download="logo-star.svb">⬇ binary</a></figcaption></figure>
+  <figure><div class="checker"><img class="sv" data-svb="1" id="img-spinner-anim" src="samples/spinner-anim.svb" alt="flor animada en SVB"></div><figcaption>spinner-anim.svb <span id="st-spinner-anim"></span> · <a href="samples/spinner-anim.svb?raw=1" download="spinner-anim.svb">⬇ binary</a> · <em>animates!</em></figcaption></figure>
 </div>
 
 <h2>Sizes</h2>
@@ -62,7 +63,7 @@ decodes the binary and responds with regular SVG. No plugin, no special browser 
 <pre id="a11y"></pre>
 
 <script type="module">
-  const NAMES = ['icon-pin', 'illustration', 'logo-star'];
+  const NAMES = ['icon-pin', 'illustration', 'logo-star', 'spinner-anim'];
   const status = (name, txt, ok) => {
     const el = document.getElementById('st-' + name);
     el.textContent = txt;
@@ -118,9 +119,34 @@ decodes the binary and responds with regular SVG. No plugin, no special browser 
 
   // validador corriendo en tu navegador sobre los ficheros reales
   const { validate } = await import('../src/validate.js');
+  // COMPRESSED files need their payload inflated before validating (the
+  // validator is sync; DecompressionStream gives us 'deflate-raw' in-browser)
+  const decompressedCopy = async (bytes) => {
+    if (!(bytes[4] & 1)) return bytes; // flag bit0 COMPRESSED
+    const header = []; // copy header varints, clearing the COMPRESSED bit
+    const r = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let p = 3; const version = bytes[3];
+    const readVar = () => { let v = 0, sh = 0; for (;;) { const b = bytes[p++]; v += (b & 127) * 2 ** sh; sh += 7; if (!(b & 128)) return v; } };
+    const verStart = p;
+    p++; // version
+    const flagsPos = p;
+    const flags = bytes[p]; p++;
+    readVar(); readVar(); // width height
+    const scale = readVar();
+    const headEnd = p;
+    const head = bytes.slice(0, headEnd);
+    const ds = new DecompressionStream('deflate-raw');
+    const stream = new Blob([bytes.slice(headEnd)]).stream().pipeThrough(ds);
+    const inflated = new Uint8Array(await new Response(stream).arrayBuffer());
+    const out = new Uint8Array(headEnd + inflated.length);
+    out.set(head); out.set(inflated, headEnd);
+    out[flagsPos] = flags & ~1; // clear COMPRESSED on the copy
+    return out;
+  };
   const valEl = document.getElementById('val');
   for (const name of NAMES) {
-    const buf = new Uint8Array(await (await fetch(`samples/${name}.svb?raw=1&v=${Date.now()}`)).arrayBuffer());
+    const raw = new Uint8Array(await (await fetch(`samples/${name}.svb?raw=1&v=${Date.now()}`)).arrayBuffer());
+    const buf = await decompressedCopy(raw);
     const r = validate(buf);
     const row = document.createElement('div');
     row.style.fontFamily = 'ui-monospace, monospace';

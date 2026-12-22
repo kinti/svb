@@ -4,7 +4,7 @@
 // ?v= busts HTTP-cached module graphs: a visitor with an old cached
 // decoder.js would otherwise keep running stale decode logic forever,
 // because sw.js itself rarely changes (no update event, imports from cache).
-import { decodeAsync } from '../src/browser-decode.js?v=3';
+import { decodeAsync } from '../src/browser-decode.js?v=4'; // v4: v0.3 grammar (STRUCT/ANIM/TEXT)
 
 self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));

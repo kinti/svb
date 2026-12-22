@@ -6,9 +6,37 @@ The format itself is versioned by its header version byte; releases here documen
 
 ## [Unreleased]
 
-### Added
+Nothing yet.
 
-- **warn-all**: the encoder now reports every feature it does not carry — CSS `<style>`, `<script>`, `clipPath`/`mask`/`filter`/`pattern`/`marker`/`symbol` definitions, and `mask`/`clip-path`/`filter` attributes on container elements. Previously some of these were dropped silently; the ladder test that exposed it is documented in the repository history. No format change.
+## [0.3.0] — 2026-12-22
+
+### Added — the "all kinds of SVGs" release (version byte `3`)
+
+Files without v0.3 features remain byte-identical v2 files; v1/v2 files stay valid for v0.3 decoders (version discipline).
+
+- **STRUCT chunk (0x08)** — `clipPath` / `mask` / `pattern` as flat content trees, referenced from the element byte (bits 6–7); pattern paint via the extended-paint sentinel. INV-18 (reference integrity), content counted in INV-14.
+- **TEXT shape (type 9)** — real `<text>` as typed data: x/y, size, weight, anchor, family (≤ 64 B), content (≤ 4096 B), escaped on emission — never markup (XSS payload regression test included).
+- **ANIM chunk (0x04)** — SMIL as typed data ("not text, not JavaScript"): 16-attribute enum, canvas/element/gradient-stop targets, keyTimes + freeze + additive flags, path morphs with single-structure + temporal deltas. Group `animateTransform` distributes exactly to descendants with `additive="sum"`. Verified playing in a real browser.
+- **Deferred `currentColor` paint** — the extended-paint sentinel carries it (paintType 1), so icon sets like Feather/Bootstrap keep their host-page tint with zero loss; stroke chrome (width/caps/join/dash) travels with the static entry.
+- **CSS static evaluator v2 (encoder-side; CSS never enters the format)** — selector chains with descendant/child combinators, true specificity, cascade tiers with `!important`, `var()` with inherited custom properties and fallbacks. Pseudo/media/siblings/calc stay out, loudly.
+- **`use`/`symbol` ingestion** — href targets expand with transform composition; cycles and missing targets warn; repeats still hit the DEF template pass; rotation instances (`rotate(deg, cx, cy)` = 3 varints).
+- **Rotation instances** for rotated template repetitions (3 varints instead of 6 quantized floats).
+- **Conformance**: spec §4.3/§6/§9 formalized; single-file round-trip carries all v3 features at once.
+
+### Fixed — findings F-13a…h (Ferrandis-mode self-audit)
+
+- keyTimes count/endpoint/monotonic validation (browsers silently ignore broken animations — now skipped loudly instead of carried dead)
+- `currentColor`/`context-*` colors: carried as deferred paint (see above) instead of silent black
+- `begin` interactive/non-temporal and negative offsets: warnings + clamping instead of silent auto-start
+- quoted multi-word `font-family` survives with escaped quotes
+- `repeatCount` cap and unparseable `dur` now warn
+
+### Measured
+
+- Corpus (1,087 production icons, svgo multipass + brotli baseline): median ×0.283, 100% < svgo+brotli — icons now carry their real deferred paint.
+- Content ladder (complex + animated files): everything round-trips alive at ×0.33–0.70 of svg+brotli (v0.2 delivered 0% of this content). 91/91 tests.
+
+## [0.2.1] — 2026-09-02 the encoder now reports every feature it does not carry — CSS `<style>`, `<script>`, `clipPath`/`mask`/`filter`/`pattern`/`marker`/`symbol` definitions, and `mask`/`clip-path`/`filter` attributes on container elements. Previously some of these were dropped silently; the ladder test that exposed it is documented in the repository history. No format change.
 - **CLI batch mode**: `svb encode <indir/> <outdir/>` converts every `.svg` in a directory with a per-file report (size, warnings) and a summary; `--strict` turns any warning into a non-zero exit for build pipelines. CLI banner and default generator string now track the real version.
 - **Conformance vectors**: `vectors/` ships four golden `.svb` files (icon, gradient, negative coordinates, DEF templates) with sources, SHA-256 manifest, and a byte-exactness test — the kernel of a conformance suite for third-party implementations.
 - **SPEC Appendix A**: container grammar in ABNF (header, chunk framing, varuint alphabet, emission order).
@@ -55,6 +83,7 @@ The format itself is versioned by its header version byte; releases here documen
 
 - First public release: header, chunk container (STYLE / GEOM / A11Y / META), geometric subset, validator, fuzzer, Service Worker polyfill, CLI, benchmark over 1,087 production SVGs (median svb/svg ×0.272 at v0.1).
 
+[0.3.0]: https://github.com/kinti/svb/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/kinti/svb/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/kinti/svb/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/kinti/svb/compare/v0.1.0...v0.1.1
