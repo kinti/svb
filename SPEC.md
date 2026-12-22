@@ -38,7 +38,8 @@ The initial bytes of the file, never compressed:
 | Field       | Type    | Value                                                 |
 |-------------|---------|-------------------------------------------------------|
 | magic       | 3 bytes | `53 56 42` (`"SVB"`)                                  |
-| version     | u8      | `1` = v0.1 grammar · `2` = adds DEF/GRAD chunks, instance elements and command-run packing |
+| version     | u8      | `1` = v0.1 grammar · `2` = adds DEF/GRAD chunks, instance elements and command-run packing
+                · `3` = adds STRUCT chunk, text shape, structure/paint references, rotation instances, ANIM chunk (§4.3, §6, §9) |
 | flags       | u8      | see table                                             |
 | width       | varuint | canvas width in user units (≤ 65535)                  |
 | height      | varuint | canvas height                                         |
@@ -50,11 +51,12 @@ The initial bytes of the file, never compressed:
 |-----|---------------|------------------------------------------------------------------------|
 | 0   | COMPRESSED    | the chunk stream is DEFLATE-compressed (raw, no zlib header)           |
 | 1   | HAS_A11Y      | an A11Y chunk exists                                                   |
-| 2   | HAS_ANIMATION | reserved                                                               |
+| 2   | HAS_ANIMATION | an ANIM chunk exists (v0.3)                                            |
 | 3   | HAS_STYLE     | a STYLE chunk exists                                                   |
 | 4   | HAS_DEF       | a DEF (templates) chunk exists                                         |
 | 5   | HAS_GRAD      | a GRAD (gradients) chunk exists                                        |
-| 6–7 | —             | reserved, 0                                                            |
+| 6   | HAS_STRUCT    | a STRUCT chunk exists (v0.3)                                           |
+| 7   | —             | reserved, 0                                                            |
 
 ## 4. Chunk container
 
@@ -69,10 +71,11 @@ chunk  =  tag:u8  size:varuint  body[size]
 | `0x01` | STYLE | no        | table of shared styles                         |
 | `0x02` | GEOM  | yes, once | ordered list of elements                       |
 | `0x03` | A11Y  | no (flag) | accessible name/description                    |
-| `0x04` | ANIM  | reserved  | declarative animation (v0.2)                   |
+| `0x04` | ANIM  | no (flag) | declarative animation, typed data (v0.3, §9)   |
 | `0x05` | META  | no        | metadata (generator, license…)                 |
 | `0x06` | DEF   | no (flag) | templates + instances (v0.2 repetition)        |
 | `0x07` | GRAD  | no (flag) | gradient definitions (v0.2)                    |
+| `0x08` | STRUCT| no (flag) | clipPath / mask / pattern content trees (v0.3, §4.3) |
 | rest   | EXT   | no        | **must be skipped** by reading `size` → forward compat |
 
 Rules: a conforming decoder must be able to skip any unknown chunk without blocking rendering. Progressive rendering (v0.2) will exploit this property by ordering chunks from "renderable base" to "refinement".
@@ -116,6 +119,34 @@ gradient ×grad_count:
     offset: u8 (0–255 → 0–1) · color: R,G,B · [alpha: u8 if stops-carry-alpha]
 ```
 
+### 4.3 STRUCT chunk (0x08) — clipPath / mask / pattern (v0.3)
+
+Referenced decoration structures: each entry is a flat content tree that the
+decoder re-emits inside `<defs>` as `<clipPath id="svbc{i}">`,
+`<mask id="svbm{i}">` or `<pattern id="svbp{i}" …>` (index `{i}` = position in
+this chunk). Elements reference structures from the element byte (§6).
+
+```
+struct_count: varuint
+struct ×struct_count:
+  kind: u8            0 clipPath · 1 mask · 2 pattern    (normative: > 2 reject)
+  if kind = 2 (pattern):
+    tile_width:  varuint fixed
+    tile_height: varuint fixed
+    units: u8    0 objectBoundingBox · 1 userSpaceOnUse (normative: > 1 reject)
+  elem_count: varuint
+  element ×elem_count (identical encoding to GEOM elements;
+                       instances forbidden inside structures — normative, INV-13;
+                       the reference encoder emits no clip/mask references here)
+```
+
+Normative integrity (INV-18): a clip reference must target a structure of kind
+0, a mask reference kind 1, a pattern paint kind 2; references to nonexistent or
+wrong-kind structures are rejected. Structure content counts toward the §12
+expansion budget (INV-14): every structure emits its content exactly once.
+Unreferenced structures are permitted (they render nothing, matching SVG
+semantics for unreferenced `<defs>` content).
+
 ## 5. STYLE chunk (0x01)
 
 An indexed style table; elements reference an entry by index. Interning repeated styles (e.g. a brand color in an icon) is one of the wins over SVG.
@@ -152,11 +183,16 @@ count: varuint
 element ×count:
   elem_byte: u8
       bit 0–3  shape: 1 rect · 2 circle · 3 ellipse · 4 line · 5 polyline · 6 polygon · 7 path · 8 instance (v0.2)
-                      · 8 instance (v0.2)
+                      · 9 text (v0.3)
       bit 4    has transform: 6 × varint fixed matrix (SVG matrix(a,b,c,d,e,f) order)
       bit 5    inline style (same encoding as a STYLE entry, in place)
-      bit 6–7  reserved, 0
-  [ style_index: varuint ]     if bit 5 = 0
+      bit 6    has clip reference: varuint structure index (v0.3, kind 0, §4.3)
+      bit 7    has mask reference:  varuint structure index (v0.3, kind 1, §4.3)
+  [ extended paint ]           if style_index = VARUINT_MAX (v0.3, see below)
+  [ style_index: varuint ]     if bit 5 = 0 and no extended paint
+  [ inline style entry ]       if bit 5 = 1
+  [ clip_ref: varuint ]        if bit 6
+  [ mask_ref: varuint ]        if bit 7
   [ matrix a,b,c,d,e,f ]       if bit 4
   shape data (absolute positions → signed **varint**; sizes and radii → **varuint**):
     rect      x:varint, y:varint, w:varuint, h:varuint, rx:varuint, ry:varuint
@@ -176,10 +212,38 @@ element ×count:
     path (version 2)      run_count: varuint, then per run:
                 run: varuint = (count << 3) | cmd     with cmd ∈ {M,L,C,Q,A,Z}, count ≥ 1
                 followed by count × command data (same layout as above)
-    instance (v0.2)       inst_byte:u8 (bit0: 0 translate-only · 1 full matrix),
+    text (v0.3)       x:varint, y:varint, font_size:varuint,
+                      weight:u8 (1–9 → 100–900; normative: outside 1–9 reject),
+                      anchor:u8 (0 start · 1 middle · 2 end; normative: > 2 reject),
+                      font_family: lenpfx-utf8 (normative: > 64 bytes reject),
+                      content: lenpfx-utf8 (normative: > 4096 bytes reject)
+    instance (v0.2)       inst_byte:u8 (0 translate-only · 1 full matrix · 2 rotation, v0.3;
+                          normative for readers: 2 requires version 3),
                           tmpl_id:varuint,
-                          then tx,ty:varint fixed (translate-only) or 6 × varint fixed matrix
+                          translate-only → tx,ty:varint fixed (absolute);
+                          full matrix → 6 × varint fixed;
+                          rotation (v0.3) → deg:varint (normative: 0 reject),
+                          center_x, center_y: varint fixed
+                          (emitted as SVG transform="rotate(deg cx cy)")
 ```
+
+**Extended paint sentinel (v0.3)**: an element whose paint is deferred carries
+`style_index = VARUINT_MAX` (2⁴⁹−1) followed by:
+
+```
+paint_type: u8     0 pattern — pattern_index: varuint → STRUCT kind 2 (normative: must exist, §4.3)
+                   1 currentColor — mask: u8 (bit0 fill · bit1 stroke; normative: 0 or > 3 reject)
+                   other values reject (normative)
+style entry        inline STYLE entry (fill/stroke in it are ignored when masked)
+```
+
+The decoder substitutes `fill="url(#svbp{n})"` for a pattern paint and
+`fill/stroke="currentColor"` for the deferred paint, then applies the remaining
+fields of the style entry (opacity, stroke width/caps/join/dash). This is how
+`currentColor` is carried: it is **deferred paint** — the host page's CSS
+`color` property keeps controlling the tint exactly as with the original SVG.
+On emission, strings are escaped and never interpreted (INV-17); no element
+carries classes, stylesheets or scripts.
 
 **Point encoding in `path`**: the first `M` of each path is absolute (two signed varints — negative coordinates are legal). Every subsequent point is stored as a **zigzag delta from the pen** (the current position after the previous point), regardless of the command. This delta encoding is the main source of savings: for contiguous coordinates, deltas fit in 1 byte where SVG spends 6–10 characters.
 
@@ -211,18 +275,72 @@ Decoder emission rules towards SVG: `name` → `<title>` and `desc` → `<desc>`
 
 `generator: lenpfx-utf8` — informative string, ignorable. Reserved for license and authorship in v0.2.
 
-## 9. ANIM chunk (0x04) — reserved
+## 9. ANIM chunk (0x04) — declarative animation (v0.3)
 
-Planned design (non-normative in v0.1): keyframe track(s) per element or property (`transform`, opacity, geometry), timing with cubic curves, no expressions. Goal: replace 100% of SMIL's living usage at a byte cost of a lower order.
+SMIL animation carried as **typed data**: bounded counts, fixed field order,
+no strings beyond the path-morph commands. This is the §1.4 promise made
+normative — "not text, not JavaScript". On emission the decoder reconstructs
+standard SMIL (`<animate>`, `<animateTransform>`), which renders in any
+conforming SVG renderer without scripts.
+
+```
+anim_count: varuint
+entry ×anim_count:
+  target: varuint    0 = canvas (root transform group)
+                     attr 2 → gradient stop index (0-based, GRAD order, §4.2)
+                     otherwise → element index + 1 (§6 order; normative: must exist)
+  attr: u8           0 opacity · 1 fill RGB · 2 stop-color RGB · 3 r · 4 cx · 5 cy
+                     6 x · 7 y · 8 width · 9 height · 10 stroke-dashoffset
+                     11 rotate · 12 translate · 13 scale · 14 d (path morph) · 15 stroke RGB
+                     (normative: > 15 reject)
+  dur: varuint       milliseconds
+  begin: varuint     milliseconds (0 = document begin)
+  repeat: u8         0 once · 1 indefinite · n ≥ 2 → repeat n−1 times
+  flags: u8          bit0 keyTimes present · bit1 freeze (fill="freeze") ·
+                     bit2 additive (additive="sum") · bits 3–7 reserved, 0
+  value_count: varuint                                   (normative: > 1024 reject)
+  keyTimes: value_count × u8 (0–255 fraction)            if bit0
+  values:
+    scalar (0, 3–10)   value_count × varint fixed
+    RGB (1, 2, 15)     value_count × R,G,B (3 × u8)
+    rotate (11)        value_count × deg:varint, cx:varint fixed, cy:varint fixed
+    translate (12)     value_count × x,y varint fixed pairs
+    scale (13)         value_count × s:varint fixed (uniform)
+    morph (14)         segs_per_kf: varuint (normative: > 4096 reject),
+                       cmd ×segs_per_kf: u8 ∈ {M,L,C,Q,Z} (normative: others reject),
+                       then per keyframe × per segment: point-pair varint deltas
+                       (first keyframe absolute; later keyframes delta against the
+                       SAME segment of the previous keyframe; point count per
+                       command: M 1 · L 1 · C 3 · Q 2 · Z 0)
+```
+
+Normative reader rules: an entry whose target does not exist, whose pattern/
+stop index is out of range (attr 2), or whose keyTimes count differs from
+value_count is rejected. Encoders must skip such animations loudly rather than
+emit dead entries.
+
+**Group distribution**: an `animateTransform` declared on a container rotates/
+translates/scales every descendant rigidly about the declared center, so the
+encoder distributes it to each child as an independent entry with
+`additive = sum` — composing with the children's existing transforms without a
+group construct (groups are baked, §6).
+
+**Emission**: `values` are rendered as SMIL `values="…"` lists (numbers at the
+declared fixed-point precision, colors as hex, morphs as path data),
+`dur`/`begin` in seconds, `repeatCount` per the repeat byte, `fill="freeze"`
+and `additive="sum"` per the flag bits. Canvas entries (target 0) wrap the
+decoded content in a single `<g>` carrying the emitted animation.
 
 ## 10. Media type and registration
 
-- `image/x-svb` — until registration completes.
+- `image/svb` — IANA media type registration in progress per RFC 6838 (draft application: [`docs/iana-media-type.md`](docs/iana-media-type.md); fallback during review: `image/vnd.svb`). Until registered, `image/x-svb` is used informally.
 - Target: `image/svb` in the IANA media type registry (expert review, RFC 6838), with this specification as reference.
 
 ## 11. Conformance
 
-A conforming **encoder** emits a valid header, at least one GEOM chunk, chunks in ascending tag order, and no bytes outside chunks. A conforming **decoder** accepts any v1 or v2 file, ignores unknown chunks, and renders the GEOM+STYLE subset; A11Y support is mandatory for the "accessible SVB" seal. Version-2 constructs (DEF/GRAD/instances/runs) require the version byte to be 2; a decoder that cannot render them MUST reject such files cleanly at the header instead of misparsing. Version-2 files may additionally use the DEF, GRAD and instance constructs; a decoder that cannot render them MUST reject version-2 files cleanly at the header instead of misparsing (version discipline).
+A conforming **encoder** emits a valid header, at least one GEOM chunk, chunks in the emission order of §4 (STYLE, DEF, GRAD, STRUCT, ANIM, GEOM, A11Y, META — decoders must not depend on the order), and no bytes outside chunks. A conforming **decoder** accepts any v1, v2 or v3 file, ignores unknown chunks, and renders the GEOM+STYLE subset; A11Y support is mandatory for the "accessible SVB" seal. Version-3 constructs (STRUCT/ANIM/text/structure references/rotation instances/extended paint) require the version byte to be 3; a decoder that cannot render them MUST reject such files cleanly at the header instead of misparsing (version discipline) — this is what makes the v3-only element bits and paint sentinel safe: an old decoder never reaches the bytes they occupy.
+
+Encoder obligations common to all versions: every feature the encoder drops or replaces MUST be reported as a warning (warn-all); animations whose `keyTimes` count differs from their value count, or whose keyTimes are not monotonic 0…1, MUST be skipped loudly rather than emitted (browsers ignore such animations, so carrying them would be a silent loss).
 
 ## 12. Security
 
@@ -237,6 +355,8 @@ Hardening rules, **normative for implementations**:
 
 ## 13. History
 
+- **v0.3 (2026-12-22)** — coverage release (version byte `3`; v1/v2 files remain valid; files without v0.3 features stay byte-identical v2): STRUCT chunk (§4.3 — clipPath/mask/pattern as flat content trees with clip/mask references in element-byte bits 6–7), TEXT shape type 9 (typed strings with 64/4096-byte caps, escaped on emission — INV-17), extended-paint sentinel (style_index = VARUINT_MAX → pattern reference or deferred `currentColor` paint with per-field mask), rotation instances (`inst_byte` 2 → rotate(deg cx cy) in 3 varints), ANIM chunk (§9 — SMIL as typed data: 16-attribute enum, keyTimes/freeze/additive flags, path morphs with single-structure + temporal deltas), structural-safety invariants INV-17/INV-18 (string handling, reference integrity) with structure content counted in the INV-14 expansion budget. Encoder: static CSS evaluator (cascaded resolution baked into attributes — CSS never enters the format), `use`/`symbol` ingestion, warn-all drop reporting.
+
 - **v0.2.1 (2026-09-02)** — implementation fix only: gradient references on container elements (`<g fill="url(#g)">`) no longer crash the encoder. No format change; no byte of the container is affected.
 - **v0.2 (2026-08-31)** — repetition and gradients release (version byte `2`; v1 files remain valid): DEF chunk (flat templates, translate-only or full-matrix instances — SVG `<use>` semantics), GRAD chunk (linear/radial, OBB-u8 or userSpace coordinates, per-gradient alpha, optional gradientTransform), style fill/stroke type 3 = gradient reference, MVT-style command-run packing (`(count << 3) | cmd`), flags HAS_DEF/HAS_GRAD, invariants INV-13 (reference integrity, flat templates) and INV-14 (expansion budget ≤ 1M emitted elements — the template-bomb guard), strict gradient vocabulary.
 - **v0.1.1 (2026-08-30)** — security hardening release: EOF guards on all readers, declared-count bounds, decompression output cap, encoder input cap, quadratic attr parsing fixed; §12 added (normative). Format unchanged: files produced by v0.1 encoders remain valid, version byte stays `1`.
@@ -248,19 +368,19 @@ The file-level byte layout. Per-chunk payload layouts are normative in their own
 
 ```abnf
 file         = %x53 %x56 %x42 version flags width height scale *chunk
-version      = %x01 / %x02            ; grammar level; unknown versions rejected (INV-16)
-flags        = u8                     ; bit 0 COMPRESSED · 1 HAS_A11Y · 2 HAS_ANIMATION (reserved)
-                                      ; 3 HAS_STYLE · 4 HAS_DEF · 5 HAS_GRAD
+version      = %x01 / %x02 / %x03     ; grammar level; unknown versions rejected (INV-16)
+flags        = u8                     ; bit 0 COMPRESSED · 1 HAS_A11Y · 2 HAS_ANIMATION
+                                      ; 3 HAS_STYLE · 4 HAS_DEF · 5 HAS_GRAD · 6 HAS_STRUCT
 width        = varuint                ; canvas, integer units
 height       = varuint
 scale        = varuint                ; fixed-point denominator; > 0 (INV-4)
 chunk        = chunk-type chunk-length payload
-chunk-type   = u8                     ; 0x01 STYLE · 0x02 GEOM · 0x03 A11Y · 0x04 META
-                                      ; 0x06 DEF · 0x07 GRAD
+chunk-type   = u8                     ; 0x01 STYLE · 0x02 GEOM · 0x03 A11Y · 0x04 ANIM
+                                      ; 0x05 META · 0x06 DEF · 0x07 GRAD · 0x08 STRUCT
 chunk-length = varuint                ; payload octet count — skipping a chunk is
                                       ; arithmetic (pos += n), never parsing
 payload      = chunk-lengthOCTET      ; layout per section
 varuint      = 0*6 %x80-FF %x00-7F    ; LEB128, at most 7 octets, value < 2^49 (INV-1)
 ```
 
-Emission order (v0.2 encoders): `STYLE DEF GRAD GEOM A11Y META`. Only GEOM is mandatory; the rest are gated by their flag bits and may be absent. Chunk types unknown to a decoder are skipped via `chunk-length` without interpretation (forward compatibility).
+Emission order (v0.3 encoders): `STYLE DEF GRAD STRUCT ANIM GEOM A11Y META`. Only GEOM is mandatory; the rest are gated by their flag bits and may be absent. Chunk types unknown to a decoder are skipped via `chunk-length` without interpretation (forward compatibility).
