@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { ByteReader } from '../src/svb.js';
 import { encode } from '../src/encoder.js';
 import { decode } from '../src/decoder.js';
 import { validate } from '../src/validate.js';
@@ -22,12 +23,24 @@ const CASES = [
   ['v04-template', ['#7048e8']],
 ];
 
-test('vectors: encode(source) is byte-exact against the golden files', () => {
+test('vectors: exact header, chunk bytes and runtime DEFLATE stream', () => {
   for (const [name] of CASES) {
     const src = readFileSync(join(HERE, 'src', `${name}.svg`), 'utf8');
     const golden = readFileSync(join(HERE, `${name}.svb`));
     const { bytes } = encode(src, OPTS);
-    assert.ok(Buffer.from(bytes).equals(golden), `${name}: re-encoding diverges from the golden vector`);
+    const r = new ByteReader(golden);
+    r.pos = 5;
+    r.varuint(); r.varuint(); r.varuint();
+    const prefix = golden.subarray(0, r.pos);
+    const payload = INFLATE(golden.subarray(r.pos));
+    const actual = Buffer.from(bytes);
+    assert.deepEqual(actual.subarray(0, r.pos), prefix, name);
+    assert.deepEqual(INFLATE(actual.subarray(r.pos)), payload, name);
+    assert.deepEqual(actual.subarray(r.pos), DEFLATE(payload), name);
+    // Keep exact historical compressed bytes on the reference runtime.
+    if (process.versions.node.startsWith('20.') || process.env.SVB_STRICT_GOLDEN === '1') {
+      assert.deepEqual(actual, golden, name);
+    }
   }
 });
 

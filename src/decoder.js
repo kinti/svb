@@ -569,7 +569,11 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
     }
   }
   const labelMap = new Map();
-  if (a11y) for (const l of a11y.labels) labelMap.set(l.index, l);
+  // Older encoders stored title and description in separate records.
+  if (a11y) for (const l of a11y.labels) {
+    const prev = labelMap.get(l.index);
+    labelMap.set(l.index, { name: l.name || prev?.name, desc: l.desc || prev?.desc });
+  }
 
   const usedGrads = new Set();
   const body = [];
@@ -608,7 +612,6 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
     if (el.shape.kind === 'instance') {
       const tmpl = byId.get(el.shape.tmplId);
       const rot = el.shape.rotate;
-      const R = rot ? rotMatrix(rot.deg) : null;
       const X = el.shape.matrix ?? [1, 0, 0, 1, el.shape.tx, el.shape.ty];
       const instAnims = animByTarget.get(idx + 1);
       const instAnimInner = instAnims ? animMarkup(instAnims) : '';
@@ -618,18 +621,11 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
         let inner = '';
         if (rot) {
           // rotation instance: exact SVG rotate(deg cx cy) semantics
-          const teM = te.matrix ?? [1, 0, 0, 1, 0, 0];
-          const identity = teM[0] === 1 && teM[1] === 0 && teM[2] === 0 && teM[3] === 1 && teM[4] === 0 && teM[5] === 0;
-          if (identity) {
-            attrs.push(`transform="rotate(${rot.deg} ${num(rot.cx)} ${num(rot.cy)})"`);
-            inner = shapeSvg(te.shape, attrs);
-          } else {
-            const combined = matMul(R, teM);
-            attrs.push(`transform="matrix(${combined.map(num).join(' ')}) rotate(${rot.deg} ${num(rot.cx)} ${num(rot.cy)})"`);
-            inner = shapeSvg(te.shape, attrs);
-          }
-        } else if (el.shape.matrix) {
-          // full-matrix instance: emit the transform attribute
+          const base = te.matrix ? ` matrix(${te.matrix.map(num).join(' ')})` : '';
+          attrs.push(`transform="rotate(${rot.deg} ${num(rot.cx)} ${num(rot.cy)})${base}"`);
+          inner = shapeSvg(te.shape, attrs);
+        } else if (el.shape.matrix || te.matrix) {
+          // Apply the instance after the template, including pure translations.
           const combined = matMul(X, te.matrix ?? [1, 0, 0, 1, 0, 0]);
           const a2 = attrs.concat([`transform="matrix(${combined.map(num).join(' ')})"`]);
           inner = shapeSvg(te.shape, a2);
@@ -723,12 +719,6 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
   return out.join('');
 }
 
-function rotMatrix(deg) {
-  const r = deg * Math.PI / 180;
-  const c = Math.cos(r), s = Math.sin(r);
-  return [c, s, -s, c, 0, 0];
-}
-
 function matMul(a, b) {
   return [
     a[0] * b[0] + a[2] * b[1],
@@ -793,7 +783,6 @@ function styleAttrs(style, scale, usedGrads) {
     attrs.push(`stroke="url(#svbg${stroke.grad})"`);
   } else if (Array.isArray(stroke)) {
     attrs.push(`stroke="${hex(stroke)}"`);
-    if (style.strokeOpacity !== undefined && style.strokeOpacity < 1) attrs.push(`stroke-opacity="${num(style.strokeOpacity)}"`);
   }
   // stroke CHROME (width/caps/join/dash) applies to ANY stroke paint — the wire
   // carries these fields whenever the style byte flags them, which for a

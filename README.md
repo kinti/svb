@@ -68,6 +68,7 @@ SVB addresses each point at the format level:
 
 ```bash
 node src/cli.js encode in.svg out.svb
+node src/cli.js encode in.svg precise.svb --scale 1024  # finer coordinates, potentially larger output
 node src/cli.js encode indir/ outdir/ [--strict]  # batch: every .svg, per-file warning report
 node src/cli.js decode out.svb back.svg
 node src/cli.js roundtrip in.svg      # encode→decode, writes the decoded SVG

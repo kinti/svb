@@ -25,6 +25,9 @@ export function encode(svgString, opts = {}) {
     throw new RangeError(`input too large (max ${MAX_INPUT} bytes)`);
   }
   const scale = opts.scale ?? 64;
+  if (!Number.isSafeInteger(scale) || scale < 1 || scale > VARUINT_MAX) {
+    throw new RangeError('scale must be a positive varuint');
+  }
   const warnings = [];
   const doc = parseXml(svgString);
   const svg = doc.children.find((n) => n.tag === 'svg');
@@ -164,9 +167,14 @@ export function encode(svgString, opts = {}) {
     // page keeps controlling the tint; the static entry keeps the stroke chrome
     // (width/caps/join/dash) via a style flag so it is not lost with the paint
     let ccMask = 0;
-    if (style.fill === 'CURRENT_COLOR') { ccMask |= 1; style.fill = undefined; }
+    // An RGBA entry carries opacity when the mask overrides its RGB.
+    if (style.fill === 'CURRENT_COLOR') {
+      ccMask |= 1;
+      style.fill = style.fillOpacity < 1 ? '#000000' : undefined;
+    }
     if (style.stroke === 'CURRENT_COLOR') {
-      ccMask |= 2; style.stroke = undefined;
+      ccMask |= 2;
+      style.stroke = style.strokeOpacity < 1 ? '#000000' : undefined;
       if (style.strokeWidth !== undefined || style.lineCap || style.lineJoin || style.dash) style.strokeChrome = true;
     }
     const key = styleKey(style);
@@ -180,9 +188,11 @@ export function encode(svgString, opts = {}) {
     const maskRef = refs.mask ?? structRef(a, 'mask', 'mask', 'mask');
     const idx = elements.length;
     elements.push({ shape, styleIndex: sIdx, matrix: m, clipRef, maskRef, paintPattern, ccMask });
-    for (const ch of labelChildren) {
-      if (ch.tag === 'title') { elementLabels.push({ index: idx, name: ch.text || '', desc: '' }); labeled.add(idx); }
-      else if (ch.tag === 'desc') { elementLabels.push({ index: idx, name: '', desc: ch.text || '' }); labeled.add(idx); }
+    const name = a['aria-label']?.trim() || labelChildren.find(c => c.tag === 'title')?.text || '';
+    const desc = labelChildren.find(c => c.tag === 'desc')?.text || '';
+    if (name || desc) {
+      elementLabels.push({ index: idx, name, desc });
+      labeled.add(idx);
     }
     for (const an of animNodes) {
       const e = parseAnimEntry(an, warnings, scale);
@@ -280,7 +290,9 @@ export function encode(svgString, opts = {}) {
       if (tag === 'text') {
         const { attrs: a } = cascade(node, chain, cssVars);
         const shape = buildTextShape(a, node, warnings);
-        if (shape) encodeElement(shape, a, matrix, inheritedStyle, refs, node.children.filter((c) => typeof c === 'object' && (c.tag === 'title' || c.tag === 'desc')));
+        const m = a.transform ? mul(matrix, parseTransform(a.transform)) : matrix;
+        const anims = node.children.filter(c => c.tag === 'animate' || c.tag === 'animateTransform');
+        if (shape) encodeElement(shape, a, m, inheritedStyle, refs, node.children, anims);
         continue;
       }
       if (!SUPPORTED_SHAPES.has(tag)) {
@@ -313,7 +325,10 @@ export function encode(svgString, opts = {}) {
     const groups = new Map();
     elements.forEach((el, i) => {
       if (labeled.has(i)) return;
-      if (estimateSize(el) < 12) return;
+      // DEF currently serializes only styleIndex, matrix and geometry.
+      if (el.clipRef != null || el.maskRef != null || el.paintPattern != null || el.ccMask) return;
+      const [a, b, c, d] = el.matrix;
+      if (a * d === b * c) return; // relative instances require an inverse
       const k = templateKey(el);
       if (!k) return;
       if (!groups.has(k)) groups.set(k, []);
@@ -339,10 +354,6 @@ export function encode(svgString, opts = {}) {
     }
   }
 
-  function estimateSize(el) {
-    return el.shape.kind === 'path' ? 24 + el.shape.segs.length * 6 : 14;
-  }
-
   function templateKey(el) {
     const s = el.shape;
     let body;
@@ -355,12 +366,13 @@ export function encode(svgString, opts = {}) {
       case 'path': body = relPath(s.segs); break;
       default: return null;
     }
+    if (body == null) return null;
     return `${s.kind}|${el.styleIndex}|${body}`;
   }
 
   function relPts(pts) {
     const [px, py] = pts[0];
-    return pts.map(([x, y]) => `${(x - px).toFixed(2)},${(y - py).toFixed(2)}`).join(';');
+    return pts.map(([x, y]) => `${toFixed(x, scale) - toFixed(px, scale)},${toFixed(y, scale) - toFixed(py, scale)}`).join(';');
   }
 
   function relPath(segs) {
@@ -369,15 +381,15 @@ export function encode(svgString, opts = {}) {
     let out = '';
     for (const s of segs) {
       out += s.cmd;
-      if (s.arc) out += `${s.arc.rx},${s.arc.ry},${Math.round(s.arc.rot)},${s.arc.largeArc ? 1 : 0},${s.arc.sweep ? 1 : 0}`;
-      for (const [x, y] of s.pts) out += `${(x - first[0]).toFixed(2)},${(y - first[1]).toFixed(2)};`;
+      if (s.arc) out += `${s.arc.rx},${s.arc.ry},${Math.round(s.arc.rot)},${s.arc.largeArc ? 1 : 0},${s.arc.sweep ? 1 : 0}:`;
+      for (const [x, y] of s.pts) out += `${toFixed(x, scale) - toFixed(first[0], scale)},${toFixed(y, scale) - toFixed(first[1], scale)};`;
     }
     return out;
   }
 
   // ---- chunks ----
   const fileA11y = {
-    name: svg.children.find((n) => n.tag === 'title')?.text || '',
+    name: svg.attrs['aria-label']?.trim() || svg.children.find((n) => n.tag === 'title')?.text || '',
     desc: svg.children.find((n) => n.tag === 'desc')?.text || '',
   };
 
