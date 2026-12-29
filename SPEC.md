@@ -92,11 +92,13 @@ template ×tmpl_count:
   element ×elem_count       (identical encoding to GEOM elements;
                              instances forbidden inside templates — normative)
 instance (inside GEOM): elem_byte shape type 8, then:
-  inst_byte: u8             bit0: 0 translate-only · 1 full matrix; bits 1–7 reserved, 0
   tmpl_id: varuint
-  translate-only → tx, ty: varint fixed (absolute)
+  inst_byte: u8             bit0: 0 translate-only · 1 full matrix; bits 1–7 reserved, 0 in v0.2 (see §6 for v0.3)
+  translate-only → dx, dy: varint fixed (deltas, see below)
   full matrix    → 6 × varint fixed (instance transform, pre-multiplied)
 ```
+
+For translate-only instances, start the offset at `(0, 0)` at the beginning of the file. Add each signed delta pair to the previous offset in fixed-point units, then divide by `coord_scale` to obtain the translation. This accumulator is shared across template IDs. Other elements, full-matrix instances and rotation instances leave it unchanged.
 
 Instances use the template's internal styles; they carry no style reference of their own. Expanded element count must respect the §12 budget.
 
@@ -217,10 +219,10 @@ element ×count:
                       anchor:u8 (0 start · 1 middle · 2 end; normative: > 2 reject),
                       font_family: lenpfx-utf8 (normative: > 64 bytes reject),
                       content: lenpfx-utf8 (normative: > 4096 bytes reject)
-    instance (v0.2)       inst_byte:u8 (0 translate-only · 1 full matrix · 2 rotation, v0.3;
+    instance (v0.2)       tmpl_id:varuint,
+                          inst_byte:u8 (0 translate-only · 1 full matrix · 2 rotation, v0.3;
                           normative for readers: 2 requires version 3),
-                          tmpl_id:varuint,
-                          translate-only → tx,ty:varint fixed (absolute);
+                          translate-only → dx,dy:varint fixed (deltas as in §4.1);
                           full matrix → 6 × varint fixed;
                           rotation (v0.3) → deg:varint (normative: 0 reject),
                           center_x, center_y: varint fixed
