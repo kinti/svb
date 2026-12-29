@@ -35,6 +35,34 @@ test('v0.2: repeated shapes become instances and decode at the right positions',
   void bytes; void meta;
 });
 
+test('v0.2: translated instances apply the template transform before the offset', () => {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 64">
+    <g transform="translate(10 6) scale(2)">
+      <path d="M0 0h12v8h-12z"/>
+      <path d="M30 0h12v8h-12z"/>
+    </g>
+  </svg>`;
+  const { bytes, stats } = enc(svg);
+  assert.equal(stats.templates, 1);
+  const { svg: out } = dec(bytes);
+  // The second offset is already in canvas units (30 × 2).
+  const transforms = [...out.matchAll(/<path\b[^>]* transform="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(transforms, ['matrix(2 0 0 2 10 6)', 'matrix(2 0 0 2 70 6)']);
+});
+
+test('v0.2: repeated paths retain the nonzero viewBox origin adjustment', () => {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-50 -20 160 64">
+    <path d="M0 0h12v8h-12z"/>
+    <path d="M30 0h12v8h-12z"/>
+  </svg>`;
+  const { bytes, stats } = enc(svg);
+  assert.equal(stats.templates, 1);
+  const { svg: out } = dec(bytes);
+  assert.match(out, /viewBox="0 0 160 64"/);
+  const transforms = [...out.matchAll(/<path\b[^>]* transform="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(transforms, ['matrix(1 0 0 1 50 20)', 'matrix(1 0 0 1 80 20)']);
+});
+
 test('v0.2: instance deltas chain correctly across many instances', () => {
   let svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2000 100">';
   for (let i = 0; i < 25; i++) svg += `<rect x="${i * 80}" y="10" width="40" height="20" fill="#3b7"/>`;

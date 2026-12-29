@@ -6,7 +6,9 @@ The format itself is versioned by its header version byte; releases here documen
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- Preserve template transforms when decoding translate-only instances, including offsets from a nonzero viewBox origin.
 
 ## [0.3.0] — 2026-12-22
 

@@ -628,8 +628,8 @@ function buildSvg(width, height, elements, styleTable, a11y, scale, byId, gradie
             attrs.push(`transform="matrix(${combined.map(num).join(' ')}) rotate(${rot.deg} ${num(rot.cx)} ${num(rot.cy)})"`);
             inner = shapeSvg(te.shape, attrs);
           }
-        } else if (el.shape.matrix) {
-          // full-matrix instance: emit the transform attribute
+        } else if (el.shape.matrix || te.matrix) {
+          // Apply the template transform first, even when X is just a translation.
           const combined = matMul(X, te.matrix ?? [1, 0, 0, 1, 0, 0]);
           const a2 = attrs.concat([`transform="matrix(${combined.map(num).join(' ')})"`]);
           inner = shapeSvg(te.shape, a2);
