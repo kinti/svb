@@ -12,7 +12,7 @@ export function parsePathData(d) {
   TOKEN_RE.lastIndex = 0;
   while ((m = TOKEN_RE.exec(d)) !== null) {
     if (m[1]) tokens.push({ t: 'cmd', v: m[1] });
-    else if (m[2]) tokens.push({ t: 'num', v: parseFloat(m[2]) });
+    else if (m[2]) tokens.push({ t: 'num', v: m[2] });
   }
 
   const segs = [];
@@ -23,12 +23,20 @@ export function parsePathData(d) {
     if (i >= tokens.length || tokens[i].t !== 'num') {
       throw new Error(`path data: expected number at token ${i} of "${d.slice(0, 60)}"`);
     }
-    return tokens[i++].v;
+    const value = Number(tokens[i++].v);
+    if (!Number.isFinite(value)) throw new Error('path data: invalid coordinate');
+    return value;
   };
-  const num = () => {
-    // SVG allows omitted numbers to repeat the sign context; we only accept explicit ones.
-    const v = nextNum();
-    return v;
+  const num = nextNum;
+  // Arc flags are single characters. SVG allows both flags and x to
+  // share one numeric token, e.g. "0112.5" means 0, 1, 12.5.
+  const flag = () => {
+    const token = tokens[i];
+    if (token?.t !== 'num' || !/^[01]/.test(token.v)) throw new Error('path data: expected arc flag');
+    const on = token.v[0] === '1';
+    if (token.v.length === 1) i++;
+    else token.v = token.v.slice(1);
+    return on;
   };
 
   let cx = 0, cy = 0; // current point
@@ -103,7 +111,7 @@ export function parsePathData(d) {
       case 's': {
         do {
           let x2 = num(), y2 = num(), x = num(), y = num();
-          const [x1, y1] = lastCtrl
+          const [x1, y1] = lastCtrl && segs.at(-1)?.cmd === 'C'
             ? [2 * cx - lastCtrl[0], 2 * cy - lastCtrl[1]]
             : [cx, cy];
           [x2, y2] = toAbs(cmd, x2, y2, cx, cy);
@@ -127,7 +135,7 @@ export function parsePathData(d) {
       }
       case 't': {
         do {
-          const [x1, y1] = lastCtrl ? [2 * cx - lastCtrl[0], 2 * cy - lastCtrl[1]] : [cx, cy];
+          const [x1, y1] = lastCtrl && segs.at(-1)?.cmd === 'Q' ? [2 * cx - lastCtrl[0], 2 * cy - lastCtrl[1]] : [cx, cy];
           let x = num(), y = num();
           [x, y] = toAbs(cmd, x, y, cx, cy);
           push('Q', [[x1, y1], [x, y]]);
@@ -139,7 +147,7 @@ export function parsePathData(d) {
       case 'a': {
         do {
           const rx = num(), ry = num(), rot = num();
-          const largeArc = num() !== 0, sweep = num() !== 0;
+          const largeArc = flag(), sweep = flag();
           let x = num(), y = num();
           [x, y] = toAbs(cmd, x, y, cx, cy);
           push('A', [[x, y]], { arc: { rx: Math.abs(rx), ry: Math.abs(ry), rot, largeArc, sweep } });
@@ -185,6 +193,5 @@ export function serializePathData(segs) {
 }
 
 function f(n) {
-  const r = Math.round(n * 100) / 100;
-  return String(r);
+  return String(n);
 }

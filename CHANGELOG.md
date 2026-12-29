@@ -6,9 +6,22 @@ The format itself is versioned by its header version byte; releases here documen
 
 ## [Unreleased]
 
-### Fixed
+### 0.3.1 candidate
 
-- Preserve template transforms when decoding translate-only instances, including offsets from a nonzero viewBox origin.
+- Compose translated and rotated instances with their template transforms.
+  Avoid sharing unsupported paint, clipping, masking or singular transforms.
+- Preserve offsets from nonzero viewBox origins in repeated shapes. Thanks
+  to @bairorb for the report, fix and regression tests in PR #4.
+- Parse adjacent SVG arc flags and reflect control points within the same
+  curve family. Preserve path coordinate precision and deferred paint alpha.
+- Preserve paired element labels, direct aria-label values and text transforms.
+  Separate file conformance from accessible naming and check label indices.
+- Keep caller buffers intact across validation and asynchronous decoding.
+  Report malformed headers and chunks through structured diagnostics.
+- Align CLI metadata with package version and accept --scale before paths.
+  Pass through non-200 responses in both service workers.
+- Add a visual corpus check and portable conformance checks. No wire format
+  change. Re-encode original SVGs if a previous encoder discarded geometry.
 
 ## [0.3.0] — 2026-12-22
 

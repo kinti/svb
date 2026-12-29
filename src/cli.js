@@ -15,6 +15,7 @@ import { MAX_DECOMPRESSED } from './svb.js';
 import { validate } from './validate.js';
 import { runFuzz } from './fuzz.js';
 
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const DEFLATE = (u8) => zlib.deflateRawSync(u8, { level: 9 });
 const INFLATE = (u8) => zlib.inflateRawSync(u8, { maxOutputLength: MAX_DECOMPRESSED });
 
@@ -38,7 +39,7 @@ try {
 }
 
 function usage() {
-  return `SVB v0.2.1 — Scalable Vector Binary
+  return `SVB v${version} — Scalable Vector Binary
 usage:
   svb encode <in.svg> <out.svb> [--scale 64] [--generator "app"] [--raw]
   svb encode <indir/> <outdir/> [--strict]   # batch: every .svg in indir
@@ -57,13 +58,13 @@ function readArg(args, name, def) {
 function cmdEncode(args) {
   const positional = [];
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--generator') { i++; continue; }
+    if (args[i] === '--generator' || args[i] === '--scale') { i++; continue; }
     if (!args[i].startsWith('--')) positional.push(args[i]);
   }
   const [inp, outp] = positional;
   if (!inp || !outp) throw new Error('encode needs <in.svg> <out.svb> or <indir/> <outdir/>');
   const scale = Number(readArg(args, '--scale', 64));
-  const generator = readArg(args, '--generator', 'svb-cli/0.2.1');
+  const generator = readArg(args, '--generator', `svb-cli/${version}`);
   const rawOut = args.includes('--raw');
   const strict = args.includes('--strict');
   const deflate = rawOut ? null : DEFLATE;

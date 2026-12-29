@@ -1,8 +1,8 @@
 // Browser-friendly async decode: uses DecompressionStream for COMPRESSED files.
 // Works in any modern browser and Node ≥ 18 (both expose DecompressionStream).
 
-import { decode } from './decoder.js';
-import { MAX_DECOMPRESSED } from './svb.js';
+import { decode } from './decoder.js?v=5';
+import { ByteReader, MAX_DECOMPRESSED } from './svb.js';
 
 const FLAG_COMPRESSED = 1;
 
@@ -36,22 +36,14 @@ export async function decodeAsync(buffer, opts = {}) {
 
   // Rebuild an uncompressed copy: fixed header prefix (3 magic + version + flags)
   // followed by three varuints, then the DEFLATE-raw payload.
-  let pos = 5;
-  const readVar = () => {
-    let result = 0, shift = 0;
-    for (;;) {
-      if (pos >= bytes.length) throw new RangeError('unexpected end of buffer');
-      const b = bytes[pos++];
-      result += (b & 0x7f) * 2 ** shift;
-      if ((b & 0x80) === 0) return result;
-      shift += 7;
-    }
-  };
-  readVar(); readVar(); readVar(); // width, height, scale
-
-  const head = bytes.slice(0, pos);
+  const reader = new ByteReader(bytes);
+  reader.pos = 5;
+  reader.varuint(); reader.varuint(); reader.varuint();
+  const pos = reader.pos;
+  // Buffer.slice() aliases the caller's memory in Node.
+  const head = Uint8Array.from(bytes.subarray(0, pos));
   head[4] &= ~FLAG_COMPRESSED;
-  const body = bytes.slice(pos);
+  const body = bytes.subarray(pos);
 
   const stream = new Blob([body]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
   const payload = await readCapped(stream, cap);

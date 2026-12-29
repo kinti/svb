@@ -5,7 +5,7 @@ import { CHUNK, ByteReader, MAX_DECOMPRESSED } from './svb.js';
 import { decode } from './decoder.js';
 import { parseXml } from './xml.js';
 
-const VALIDATOR_VERSION = '0.2.0';
+const VALIDATOR_VERSION = '0.3.1';
 const CEILING = MAX_DECOMPRESSED;
 
 export function validate(bytes, opts = {}) {
@@ -52,8 +52,15 @@ export function validate(bytes, opts = {}) {
 
   const rd = new ByteReader(bytes);
   rd.pos = 4; // magic(3) + version(1)
-  const flags = rd.u8();
-  const width = rd.varuint(), height = rd.varuint(), scale = rd.varuint();
+  let flags, width, height, scale;
+  try {
+    flags = rd.u8();
+    width = rd.varuint();
+    height = rd.varuint();
+    scale = rd.varuint();
+  } catch (e) {
+    return bail('V-03', 'header', e.message);
+  }
   const headerOk = scale > 0;
   check('V-03', 'header complete, coord_scale > 0', headerOk, `scale=${scale} canvas=${width}x${height}`);
   if (!headerOk) return bail('V-03', 'header', 'malformed header');
@@ -81,7 +88,7 @@ export function validate(bytes, opts = {}) {
 
   // ---- V-04 chunk walk (grammar + full coverage) ----
   let a11yBody = null, geomCount = -1, walkOk = true, walkDetail = '';
-  {
+  try {
     const pr = new ByteReader(payload);
     while (pr.remaining > 0) {
       if (pr.remaining < 2) { walkOk = false; walkDetail = 'trailing partial chunk'; break; }
@@ -95,14 +102,16 @@ export function validate(bytes, opts = {}) {
         geomCount = c.varuint();
       }
     }
-    check('V-04', 'chunk grammar: sizes, bounds, full coverage', walkOk, walkDetail);
+  } catch (e) {
+    return bail('V-04', 'chunk grammar', e.message);
   }
+  if (walkOk) check('V-04', 'chunk grammar: sizes, bounds, full coverage', true);
   if (!walkOk) return bail('V-04', 'chunk grammar', walkDetail || 'incomplete walk');
   if (geomCount < 0) return bail('V-04', 'GEOM chunk', 'missing GEOM chunk');
 
   // ---- full grammar + references + expansion via the real decoder ----
   // rebuild an uncompressed copy: header (flag COMPRESSED cleared) + payload
-  const head = bytes.slice(0, rd.pos);
+  const head = Uint8Array.from(bytes.subarray(0, rd.pos));
   head[4] &= ~0x01;
   const work = new Uint8Array(head.length + payload.length);
   work.set(head, 0);
@@ -134,7 +143,8 @@ export function validate(bytes, opts = {}) {
 
   // ---- V-09 emission safety (finite numbers + well-formed SVG) ----
   const out = decoded.svg;
-  const finiteOk = !/NaN|Infinity/.test(out);
+  // Check numeric attributes only. Titles and text may contain "Infinity".
+  const finiteOk = !/\s(?!font-family=|aria-label=)[\w:-]+="[^"]*(?:NaN|Infinity)/.test(out.replace(/>[^<]+</g, '><'));
   const wellFormed = !out.includes('//>') && out.startsWith('<svg') && out.endsWith('</svg>');
   let parses = true;
   try { parseXml(out); } catch { parses = false; }
@@ -150,7 +160,7 @@ export function validate(bytes, opts = {}) {
       desc = ar.lenpfxUtf8();
       const lc = ar.varuint();
       for (let i = 0; i < lc; i++) {
-        ar.varuint();
+        if (ar.varuint() >= geomCount) labelsOk = false;
         ar.lenpfxUtf8();
         ar.lenpfxUtf8();
       }
@@ -166,20 +176,20 @@ export function validate(bytes, opts = {}) {
   check('V-10', 'A11Y flag consistent with chunk presence', flagConsistent,
     flagConsistent ? '' : `flag says ${!!report.a11y.flag}, chunk ${a11yBody ? 'present' : 'absent'}`);
 
-  const nameOk = !!a11yBody && name.length > 0;
+  const nameOk = !!a11yBody && name.trim().length > 0;
   check('V-11', 'accessible name non-empty', nameOk, name || '(empty)');
-  check('V-12', 'description present', !!a11yBody && desc.length > 0, desc);
+  check('V-12', 'description present', !!a11yBody && desc.trim().length > 0, desc);
   check('V-13', 'element label indices valid', labelsOk, `${labels} labels`);
 
   // ---- verdict ----
-  const hardFail = checks.some((c) => !c.pass && c.id !== 'V-12' && c.id !== 'V-13');
+  const hardFail = checks.some((c) => !c.pass && c.id !== 'V-11' && c.id !== 'V-12');
   if (hardFail) { report.verdict = 'FAIL'; return report; }
 
   report.verdict = 'PASS';
   if (nameOk) {
     report.verdict = 'SEAL — SVB accesible';
     report.seal = true;
-    report.sealFull = desc.length > 0;
+    report.sealFull = desc.trim().length > 0;
   }
   return report;
 }

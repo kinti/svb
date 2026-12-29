@@ -4,18 +4,20 @@
 // ?v= busts HTTP-cached module graphs: a visitor with an old cached
 // decoder.js would otherwise keep running stale decode logic forever,
 // because sw.js itself rarely changes (no update event, imports from cache).
-import { decodeAsync } from '../src/browser-decode.js?v=4'; // v4: v0.3 grammar (STRUCT/ANIM/TEXT)
+import { decodeAsync } from '../src/browser-decode.js?v=5';
 
 self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
   if (!url.pathname.toLowerCase().endsWith('.svb')) return;
   if (url.searchParams.has('raw')) return; // escape hatch: fetch the raw binary
   event.respondWith((async () => {
     try {
       const res = await fetch(event.request);
+      if (res.status !== 200) return res;
       const buffer = await res.arrayBuffer();
       const { svg } = await decodeAsync(buffer);
       return new Response(svg, {

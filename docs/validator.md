@@ -17,7 +17,7 @@ The validator verifies. It never repairs, never executes content, and never rend
 
 ## 2. Checks
 
-Each check maps to a SPEC requirement. Hard checks (V-01…V-10) gate the verdict; accessibility checks (V-11…V-14) qualify it.
+Each check maps to a SPEC requirement. V-01 through V-10, V-13 and V-14 gate conformance. V-11 and V-12 qualify the accessibility metadata.
 
 | id | requirement (SPEC ref) | hard |
 |---|---|---|
